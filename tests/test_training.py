@@ -160,7 +160,7 @@ def test_data_summary_traces_recordings_per_device_and_sampling_shares(tmp_path)
     assert sum(summary["sampling_shares"]["positive"].values()) == pytest.approx(1, abs=1e-3)
 
 
-def test_executor_receives_the_worker_command_without_a_local_gpu_lease(tmp_path):
+def test_executor_gets_the_worker_command_but_not_the_local_gpu_lease(tmp_path):
     project = Project.create(tmp_path / "p", "Hey Nova")
     project.config["training"]["executor"] = ["/opt/queue/run"]
     (project.features / "own").mkdir(parents=True)
@@ -175,7 +175,7 @@ def test_executor_receives_the_worker_command_without_a_local_gpu_lease(tmp_path
 
     class Lease:
         def fileno(self):
-            raise AssertionError("no local GPU lease with an executor")
+            raise AssertionError("the local lease stays with the trainer")
 
     model = train(project, tmp_path / "downloads", runner=run, gpu_handle=Lease())
     assert calls[0][:2] == ["/opt/queue/run", sys.executable]

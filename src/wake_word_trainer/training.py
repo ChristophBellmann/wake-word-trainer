@@ -282,7 +282,8 @@ def train(
     seed = project.config["training"].get("seed")
     executor = project.config["training"]["executor"]
     if executor:
-        # The executor reserves and runs the GPU elsewhere; no local GPU lease.
+        # The executor reserves the GPU itself. The pipeline keeps its local lease
+        # (this trainer is active here) but does not hand it to another host.
         gpu_handle = None
     if gpu_handle is not None:
         command[5:5] = ["--gpu-lock-fd", str(gpu_handle.fileno())]

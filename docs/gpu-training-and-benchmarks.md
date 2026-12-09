@@ -232,5 +232,8 @@ Modellordner (`train_dir`), ebenfalls absolut. Das Programm muss
 - nach dem Lauf den vollständigen `train_dir` zurückschreiben und
 - mit dem Exitcode des Workers enden.
 
-Mit Executor hält der Trainer keine lokale GPU-Sperre: Belegung und
-Rechnerwahl übernimmt das externe Programm.
+Belegung und Rechnerwahl übernimmt das externe Programm. Der Trainer hält
+seine lokale Sperre trotzdem für den ganzen Lauf: Andere Dienste auf seinem
+Rechner, etwa eine Standby- oder Modellsteuerung, erkennen daran ein laufendes
+Training, auch wenn die GPU-Arbeit woanders stattfindet. Die vor dem Lauf
+pausierten GPU-Dienste (`pause_services`) bleiben bis zum Ende pausiert.

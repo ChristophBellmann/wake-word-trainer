@@ -35,8 +35,8 @@ pip install 'wake-word-trainer[train,tts] @ git+https://github.com/ChristophBell
 ```
 
 Alternativ als Container: `deploy/cuda/Dockerfile` baut dieselbe Umgebung
-(TensorFlow 2.20 mit CUDA-Wheels, Trainer mit `train`). Geprüft auf einer
-NVIDIA L40S-4C mit 4 GB VRAM über CDI (`--device nvidia.com/gpu=0`).
+(TensorFlow 2.20 mit CUDA-Wheels, Trainer mit `train`). Der GPU-Start ist auf
+einer NVIDIA L40S-4C (4 GB VRAM) über CDI (`--device nvidia.com/gpu=0`) geprüft.
 
 Für den optionalen Teacher passendes CUDA-PyTorch nach dessen offizieller
 [Installationsauswahl](https://pytorch.org/get-started/locally/) installieren.
