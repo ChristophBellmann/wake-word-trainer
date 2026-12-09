@@ -135,6 +135,35 @@ def fetch(project: Project, output: Path, device: str = "", created_after: str =
     return manifest
 
 
+class _CutCheck:
+    """Every teacher must still hear the wake word in the cut window.
+
+    Whisper word times can be off; a cut that loses part of the wake word
+    would train a broken positive. The clip then stays for listening.
+    """
+
+    def __init__(self, paths: list[Path], minimum: float, threads: int):
+        self.paths, self.minimum, self.threads, self.teachers = paths, minimum, threads, None
+
+    def __call__(self, row: dict, decision: dict) -> dict:
+        from . import audio
+
+        if self.teachers is None:
+            from .teacher import Teacher
+
+            self.teachers = [Teacher(path, device="cpu", threads=self.threads) for path in self.paths]
+        window = decision["window"]
+        try:
+            samples = audio.read(Path(row["clip"]))
+            cut = samples[round(window["start_ms"] * audio.RATE / 1000) : round(window["end_ms"] * audio.RATE / 1000)]
+            peaks = [float(teacher(cut)["peak"]) for teacher in self.teachers]
+        except Exception as err:
+            return {"eligible": False, "reason": "wake_word_cut_unclear", "error": f"{type(err).__name__}: {err}"}
+        if not peaks or min(peaks) < self.minimum:
+            return {"eligible": False, "reason": "wake_word_cut_unclear", "cut_peaks": peaks}
+        return {**decision, "cut_peaks": peaks}
+
+
 def run(
     project: Project,
     output: Path,
@@ -220,6 +249,7 @@ def run(
             evidence.append(
                 origin
                 | {"sha256": digest, "origins": origins, "origin_ambiguous": len(origins) != 1}
+                | {"clip": item["sources"][0]["path"] if item.get("sources") else None}
                 | {
                     key: item.get(key)
                     for key in (
@@ -246,8 +276,11 @@ def run(
     if policy:
         result["decisions"] = []
         positives = [project.config["wake_word"], *project.config["tts"]["phrases"]]
+        cut_check = _CutCheck(teachers or [], policy["min_positive_teacher_score"], threads)
         for row in result["clips"]:
             decision = decide(row, positives, policy)
+            if decision["eligible"] and "window" in decision:
+                decision = cut_check(row, decision)
             row["decision"] = decision
             if decision["eligible"]:
                 prefix = f"/api/wake_word_collector/export/{urllib.parse.quote(project.slug)}/review"

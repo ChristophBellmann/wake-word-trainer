@@ -7,6 +7,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from wake_word_trainer.cli import main
@@ -567,7 +568,7 @@ def test_cpu_only_policy_needs_the_no_wake_word_rule_and_two_different_models(tm
     assert not (tmp_path / "snapshot").exists()
 
 
-@pytest.mark.parametrize("case", ["both_hear_it", "one_hears_it", "teacher_low", "rule_off"])
+@pytest.mark.parametrize("case", ["both_hear_it", "one_hears_it", "teacher_low", "rule_off", "cut_loses_word"])
 def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, server, monkeypatch, case):
     import io
     import urllib.request
@@ -593,11 +594,24 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
             "scores": [],
             "findings": [],
             "duration_seconds": 3.0,
+            "sources": [{"label": "unlabelled", "path": str(output / "clip.wav")}],
         }
         (output / "clips.jsonl").write_text(json.dumps(row) + "\n")
         return {"unique_clips": 1, "findings": {}}
 
     monkeypatch.setattr("wake_word_trainer.audit.run", audit)
+    cut_peak = 0.2 if case == "cut_loses_word" else 0.9
+
+    class FakeTeacher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, samples):
+            assert len(samples) == 16000  # exactly the 0.8 s to 1.8 s window
+            return {"peak": cut_peak}
+
+    monkeypatch.setattr("wake_word_trainer.teacher.Teacher", FakeTeacher)
+    monkeypatch.setattr("wake_word_trainer.audio.read", lambda path: np.zeros(48000, dtype=np.float32))
     real_builder = urllib.request.build_opener
     posts = []
 
@@ -627,3 +641,5 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
         assert result["decisions"] == [{"sha256": posts[0]["sha256"], "state": "applied", "category": "candidates"}]
     else:
         assert posts == [] and result["labels_changed"] == 0
+    if case == "cut_loses_word":
+        assert result["clips"][0]["decision"]["reason"] == "wake_word_cut_unclear"
