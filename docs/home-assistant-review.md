@@ -297,7 +297,12 @@ teacher_calibrations:
     evidence: private-reviews/teacher-validation.json
 ```
 
-Hier entscheidet der Text, und die Teacher haben ein Vetorecht. Whisper
+Hier entscheidet der Text, und die Teacher haben ein Vetorecht. Die Wortzeiten
+des ersten STT-Modells bestimmen zugleich den Schnitt: genau eine Fundstelle
+der Phrase plus 200 ms Rand (wie beim Ausschneiden langer Aufnahmen). Der
+Student lernt das Aktivierungswort am Ende eines positiven Clips; ohne Schnitt
+würden Geräusche danach mitgelernt. Mehrere, unsichere oder fehlende
+Fundstellen bleiben zur Prüfung stehen (`wake_word_position_unclear`). Whisper
 verfehlt viele echte Aufrufe, schreibt aber in Fehlauslösungen praktisch nie
 das Aktivierungswort. Weil die Regel nicht am Mikrofon des Teachers hängt,
 braucht sie keine Geräteliste. `protected_phrases` und Teacher-Ziele zählen

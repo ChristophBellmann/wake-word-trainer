@@ -358,16 +358,28 @@ def test_a_device_without_calibration_is_never_classified_by_the_no_wake_word_ru
 POSITIVE_POLICY = {**NO_WAKE_WORD_POLICY, "wake_word_positive": True, "min_positive_teacher_score": 0.5}
 
 
-def spoken_wake_word(peak=0.97, transcript="Hey Nova!", verified="hey nova"):
+def spoken_wake_word(peak=0.97, transcript="Hey Nova!", verified="hey nova", words=None):
     row = silent_trigger()
     row["transcript"], row["verification"]["transcript"] = transcript, verified
     row["teachers"][0]["peak"] = peak
+    # A 3 s trigger: the wake word at 1.0 to 1.6 s, followed by 1.4 s of something else.
+    row["duration_seconds"] = 3.0
+    row["words"] = (
+        words
+        if words is not None
+        else [
+            {"word": " Hey", "start": 1.0, "end": 1.2, "probability": 0.9},
+            {"word": " Nova!", "start": 1.25, "end": 1.6, "probability": 0.8},
+        ]
+    )
     return row
 
 
 def test_positive_rule_needs_both_transcripts_and_high_teachers():
     result = decide(spoken_wake_word(), ["hey nova"], POSITIVE_POLICY)
     assert result["eligible"] is True and result["decision"] == "accept"
+    # Cut to the phrase plus 200 ms on both sides: the trailing noise is not learned.
+    assert result["window"] == {"start_ms": 800, "end_ms": 1800}
     assert result["reason"] == "wake_word_teacher_stt_consensus" and result["teacher_hashes"] == [HASH]
     # Any device: Whisper carries this decision, not a microphone-specific teacher.
     other = spoken_wake_word()
@@ -423,3 +435,27 @@ def test_policy_may_enable_only_the_positive_rule(tmp_path):
         path.write_text(yaml.safe_dump(broken))
         with pytest.raises(ProjectError):
             load_policy(path)
+
+
+def test_positive_rule_needs_exactly_one_timed_phrase_to_cut():
+    twice = [
+        {"word": " Hey", "start": 0.2, "end": 0.4, "probability": 0.9},
+        {"word": " Nova,", "start": 0.45, "end": 0.8, "probability": 0.9},
+        {"word": " hey", "start": 1.6, "end": 1.8, "probability": 0.9},
+        {"word": " Nova.", "start": 1.85, "end": 2.2, "probability": 0.9},
+    ]
+    unsure = [
+        {"word": " Hey", "start": 1.0, "end": 1.2, "probability": 0.1},
+        {"word": " Nova", "start": 1.25, "end": 1.6, "probability": 0.1},
+    ]
+    from wake_word_trainer.consensus import _wake_word
+
+    for row in (spoken_wake_word(words=twice), spoken_wake_word(words=[]), spoken_wake_word(words=unsure)):
+        assert _wake_word(row, ["hey nova"], POSITIVE_POLICY) == {
+            "eligible": False,
+            "reason": "wake_word_position_unclear",
+        }
+        assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False
+    row = spoken_wake_word()
+    row.pop("duration_seconds")
+    assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False

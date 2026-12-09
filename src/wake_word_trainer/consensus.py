@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 from .audit import transcript_matches
-from .extraction import tokens
+from .extraction import find_phrases, tokens
 from .project import ProjectError
 
 
@@ -260,10 +260,23 @@ def _wake_word(row: dict, positive_phrases: list[str], policy: dict) -> dict:
     blocked, _ = _teachers(row, positive_phrases, policy, policy["min_positive_teacher_score"])
     if blocked:
         return blocked
+    # The student learns the wake word at the end of a positive window: cut the
+    # clip to the phrase plus padding (word times of the first STT model), so
+    # noise before and after it is not learned as part of the wake word.
+    duration = row.get("duration_seconds")
+    if not _number(duration) or duration <= 0 or not isinstance(row.get("words"), list):
+        return {"eligible": False, "reason": "wake_word_position_unclear"}
+    try:
+        found = find_phrases(row["words"], positive_phrases, float(duration), {})
+    except (KeyError, TypeError, ValueError):
+        found = []
+    if len(found) != 1:
+        return {"eligible": False, "reason": "wake_word_position_unclear"}
     teachers = row["teachers"]
     return {
         "eligible": True,
         "decision": "accept",
+        "window": {"start_ms": found[0]["start_ms"], "end_ms": found[0]["end_ms"]},
         "reason": WAKE_WORD,
         "teacher_hashes": [t["sha256"] for t in teachers],
         "teacher_calibrations": {t["sha256"]: policy["teacher_calibrations"][t["sha256"]] for t in teachers},

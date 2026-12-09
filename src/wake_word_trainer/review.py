@@ -222,7 +222,17 @@ def run(
                 | {"sha256": digest, "origins": origins, "origin_ambiguous": len(origins) != 1}
                 | {
                     key: item.get(key)
-                    for key in ("transcript", "words", "stt", "verification", "findings", "scores", "teachers", "error")
+                    for key in (
+                        "transcript",
+                        "words",
+                        "stt",
+                        "verification",
+                        "findings",
+                        "scores",
+                        "teachers",
+                        "duration_seconds",
+                        "error",
+                    )
                 }
             )
         result = {
@@ -251,6 +261,7 @@ def run(
                     "review_id": output.name,
                     "teacher_hashes": decision["teacher_hashes"],
                     "reason": decision["reason"],
+                    **({"window": decision["window"]} if "window" in decision else {}),
                 }
                 request = urllib.request.Request(
                     url,

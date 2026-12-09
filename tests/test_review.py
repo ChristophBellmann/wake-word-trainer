@@ -578,7 +578,11 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
     def audit(shadow, sources, output, *args, **kwargs):
         output.mkdir()
         snapshot = json.loads((sources[0][1].parent / "snapshot.json").read_text())
-        heard = {"transcript": "Hey Nova!", "words": [], "stt": {"backend": "faster_whisper", "segments": []}}
+        words = [
+            {"word": " Hey", "start": 1.0, "end": 1.2, "probability": 0.9},
+            {"word": " Nova!", "start": 1.25, "end": 1.6, "probability": 0.8},
+        ]
+        heard = {"transcript": "Hey Nova!", "words": words, "stt": {"backend": "faster_whisper", "segments": []}}
         row = {
             "sha256": snapshot["clips"][0]["sha256"],
             **heard,
@@ -588,6 +592,7 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
             ],
             "scores": [],
             "findings": [],
+            "duration_seconds": 3.0,
         }
         (output / "clips.jsonl").write_text(json.dumps(row) + "\n")
         return {"unique_clips": 1, "findings": {}}
@@ -618,6 +623,7 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
     )
     if case == "both_hear_it":
         assert [(p["decision"], p["reason"]) for p in posts] == [("accept", "wake_word_teacher_stt_consensus")]
+        assert posts[0]["window"] == {"start_ms": 800, "end_ms": 1800}
         assert result["decisions"] == [{"sha256": posts[0]["sha256"], "state": "applied", "category": "candidates"}]
     else:
         assert posts == [] and result["labels_changed"] == 0
