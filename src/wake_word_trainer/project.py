@@ -86,6 +86,9 @@ DEFAULTS: dict[str, Any] = {
         "validation_batch_size": 1024,
         "progress_interval": 25,
         "seed": None,  # optional reproducible augmentation, sampling and model initialization
+        # Optional program that runs the GPU training step elsewhere, e.g. through a
+        # shared compute queue: called as executor + the worker command line.
+        "executor": [],
         "model_profile": "esphome_v2_like",
         "time_mask_max_size": 0,
         "time_mask_count": 0,
@@ -242,6 +245,13 @@ class Project:
         seed = config["training"].get("seed")
         if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
             raise ProjectError("training.seed must be null or an integer in 0..4294967295")
+        executor = config["training"]["executor"]
+        if (
+            not isinstance(executor, list)
+            or any(not isinstance(a, str) or not a for a in executor)
+            or (executor and not Path(executor[0]).is_absolute())
+        ):
+            raise ProjectError("training.executor muss leer sein oder mit einem absoluten Programmpfad beginnen")
         if config["training"]["model_profile"] not in {"esphome_v2_like", "current", "current_wider"}:
             raise ProjectError("training.model_profile: esphome_v2_like, current oder current_wider erforderlich")
         if config["training"]["device"] not in {"auto", "gpu", "cpu"}:

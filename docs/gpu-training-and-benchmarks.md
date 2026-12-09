@@ -209,3 +209,28 @@ Feature-Bau und CPU-Bewertung. Der Trainingsprozess erbt dieselbe Belegung.
 Damit kann weder die Nachtplanung noch ein LLM zwischen zwei Trainingsphasen
 die GPU übernehmen oder die Workstation in Standby schicken. Ein reiner
 `run --prepare-only` reserviert keine GPU.
+
+## Training auf einem anderen Rechner
+
+`training.executor` übergibt nur den GPU-Trainingsschritt an ein externes
+Programm, etwa an eine gemeinsame Rechenqueue mit mehreren GPU-Rechnern.
+Datenabruf, Features, Bewertung, Parity und Rollout bleiben beim Trainer.
+
+```yaml
+training:
+  executor: [/opt/queue/bin/wakeword-train]
+```
+
+Der Trainer ruft `executor + Workerbefehl` auf. Der Workerbefehl beginnt mit
+dem eigenen Python-Interpreter und nennt `--training_config` mit absolutem
+Pfad. Diese YAML-Datei enthält alle Feature-Ordner (`features_dir`) und den
+Modellordner (`train_dir`), ebenfalls absolut. Das Programm muss
+
+- dieselbe Trainer-Version mit passendem TensorFlow ausführen und die
+  Feature-Ordner unter denselben Pfaden bereitstellen,
+- die Ausgabe zeilenweise auf stdout weitergeben (Schrittanzeige),
+- nach dem Lauf den vollständigen `train_dir` zurückschreiben und
+- mit dem Exitcode des Workers enden.
+
+Mit Executor hält der Trainer keine lokale GPU-Sperre: Belegung und
+Rechnerwahl übernimmt das externe Programm.

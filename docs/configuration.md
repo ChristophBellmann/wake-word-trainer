@@ -52,6 +52,7 @@ training:
   validation_batch_size: 1024
   progress_interval: 25
   seed: null                 # optional: fester Seed für reproduzierbare Vergleiche
+  executor: []               # optional: Programm, das den GPU-Schritt anderswo ausführt (z. B. Rechenqueue)
   model_profile: esphome_v2_like  # weitere Profile: current und current_wider
   time_mask_max_size: 0
   time_mask_count: 0

@@ -280,6 +280,10 @@ def train(
         *model_args(project.config["training"]["model_profile"]),
     ]
     seed = project.config["training"].get("seed")
+    executor = project.config["training"]["executor"]
+    if executor:
+        # The executor reserves and runs the GPU elsewhere; no local GPU lease.
+        gpu_handle = None
     if gpu_handle is not None:
         command[5:5] = ["--gpu-lock-fd", str(gpu_handle.fileno())]
     if project.config["training"]["early_stopping_patience"] or project.config["training"]["lr_patience"]:
@@ -287,6 +291,7 @@ def train(
             command[5:5] = ["--control"]
     if seed is not None:
         command[5:5] = ["--seed", str(seed)]
+    command = [*executor, *command]
     model = project.model_dir / TFLITE
     model.unlink(missing_ok=True)  # never mistake the previous round's model for this one
     if runner is not None:

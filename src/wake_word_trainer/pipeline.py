@@ -79,7 +79,10 @@ def run(
     )
     guard = (
         lease("training-pipeline")
-        if not kwargs.get("prepare_only") and project.config["training"]["device"] != "cpu" and not hidden
+        if not kwargs.get("prepare_only")
+        and project.config["training"]["device"] != "cpu"
+        and not hidden
+        and not project.config["training"]["executor"]
         else contextlib.nullcontext()
     )
     with guard as handle:

@@ -34,6 +34,10 @@ pip install 'tensorflow[and-cuda]==2.20.*' 'numpy==1.26.4'
 pip install 'wake-word-trainer[train,tts] @ git+https://github.com/ChristophBellmann/wake-word-trainer'
 ```
 
+Alternativ als Container: `deploy/cuda/Dockerfile` baut dieselbe Umgebung
+(TensorFlow 2.20 mit CUDA-Wheels, Trainer mit `train`). Geprüft auf einer
+NVIDIA L40S-4C mit 4 GB VRAM über CDI (`--device nvidia.com/gpu=0`).
+
 Für den optionalen Teacher passendes CUDA-PyTorch nach dessen offizieller
 [Installationsauswahl](https://pytorch.org/get-started/locally/) installieren.
 Kein ROCm-Wheel in diese Umgebung mischen. Der automatische ROCm-Loader

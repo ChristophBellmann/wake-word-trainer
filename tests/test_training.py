@@ -10,7 +10,7 @@ import pytest
 
 from wake_word_trainer import training_worker
 from wake_word_trainer.project import Project, ProjectError
-from wake_word_trainer.training import _stream, train
+from wake_word_trainer.training import TFLITE, _stream, train
 
 
 def test_training_crash_reports_signal_and_enables_trace(tmp_path):
@@ -158,3 +158,37 @@ def test_data_summary_traces_recordings_per_device_and_sampling_shares(tmp_path)
     assert set(negative) == {"own_negative", "satellite_negative", "speech"}
     assert sum(negative.values()) == pytest.approx(1, abs=1e-3)
     assert sum(summary["sampling_shares"]["positive"].values()) == pytest.approx(1, abs=1e-3)
+
+
+def test_executor_receives_the_worker_command_without_a_local_gpu_lease(tmp_path):
+    project = Project.create(tmp_path / "p", "Hey Nova")
+    project.config["training"]["executor"] = ["/opt/queue/run"]
+    (project.features / "own").mkdir(parents=True)
+    (project.features / "own_negative").mkdir()
+    calls = []
+
+    def run(command, check):
+        calls.append(command)
+        (project.model_dir / TFLITE).parent.mkdir(parents=True, exist_ok=True)
+        (project.model_dir / TFLITE).write_bytes(b"x")
+        return subprocess.CompletedProcess(command, 0)
+
+    class Lease:
+        def fileno(self):
+            raise AssertionError("no local GPU lease with an executor")
+
+    model = train(project, tmp_path / "downloads", runner=run, gpu_handle=Lease())
+    assert calls[0][:2] == ["/opt/queue/run", sys.executable]
+    assert "--gpu-lock-fd" not in calls[0] and model == project.model_dir / TFLITE
+
+
+@pytest.mark.parametrize("executor", ["run", ["relative/run"], [""], [7]])
+def test_invalid_executor_is_rejected(tmp_path, executor):
+    import yaml
+
+    project = Project.create(tmp_path / "p", "Hey Nova")
+    config = yaml.safe_load(project.path("wakeword.yaml").read_text())
+    config.setdefault("training", {})["executor"] = executor
+    project.path("wakeword.yaml").write_text(yaml.safe_dump(config))
+    with pytest.raises(ProjectError, match=r"training\.executor"):
+        Project.load(project.root)
