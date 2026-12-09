@@ -235,5 +235,12 @@ Modellordner (`train_dir`), ebenfalls absolut. Das Programm muss
 Belegung und Rechnerwahl übernimmt das externe Programm. Der Trainer hält
 seine lokale Sperre trotzdem für den ganzen Lauf: Andere Dienste auf seinem
 Rechner, etwa eine Standby- oder Modellsteuerung, erkennen daran ein laufendes
-Training, auch wenn die GPU-Arbeit woanders stattfindet. Die vor dem Lauf
-pausierten GPU-Dienste (`pause_services`) bleiben bis zum Ende pausiert.
+Training, auch wenn die GPU-Arbeit woanders stattfindet.
+
+Die GPU-Dienste aus `pause_services` (etwa ein lokales Sprachmodell) pausiert
+der Dienst mit Executor nicht schon beim Start, denn die GPU-Arbeit kann auf
+einem anderen Rechner landen. Er gibt die Einstellungen in der Umgebung
+`WAKE_WORD_TRAINER_PAUSE` mit. Trainiert das Programm auf dem Trainerrechner
+selbst, ruft es vorher `python -m wake_word_trainer.resources pause` auf
+(Exitcode 75: VRAM trotz Pause nicht frei) und danach `resume`. Was am Ende
+noch pausiert ist, startet der Dienst selbst wieder.

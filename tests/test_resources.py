@@ -94,6 +94,39 @@ def test_service_restores_resources_after_natural_exit(tmp_path, monkeypatch):
     assert active == {"llm.service"}
 
 
+def test_service_with_executor_leaves_gpu_services_running_and_hands_over_the_pause(tmp_path, monkeypatch):
+    import sys
+
+    import yaml
+
+    from wake_word_trainer.project import Project
+    from wake_word_trainer.resources import PAUSE_ENV
+    from wake_word_trainer.service import Service
+
+    active = {"llm.service"}
+    systemd(monkeypatch, active)
+    project = Project.create(tmp_path / "p", "Hey Nova")
+    config = yaml.safe_load(project.path("wakeword.yaml").read_text())
+    config.setdefault("training", {})["executor"] = ["/opt/queue/run"]
+    project.path("wakeword.yaml").write_text(yaml.safe_dump(config))
+    token = tmp_path / "token"
+    token.write_text("x" * 32)
+    service = Service({"project": project.root, "token_file": token, "pause_services": ["llm.service"]})
+    real = subprocess.Popen
+    seen = {}
+
+    def popen(command, **kwargs):
+        seen.update(kwargs["env"])
+        return real([sys.executable, "-c", "import time; time.sleep(0.1)"], **kwargs)
+
+    monkeypatch.setattr("wake_word_trainer.service.subprocess.Popen", popen)
+    assert service.start("quick")[0] == 202
+    assert active == {"llm.service"}  # the GPU may be granted on another host
+    assert json.loads(seen[PAUSE_ENV])["units"] == ["llm.service"]
+    service.watcher.join(timeout=5)
+    assert active == {"llm.service"}
+
+
 def test_rollout_starts_after_gpu_resources_restore(tmp_path, monkeypatch):
     import sys
 
@@ -169,3 +202,35 @@ def test_service_restart_keeps_a_live_external_rollout_blocking(tmp_path, monkey
     service = Service({"project": project.root, "token_file": token})
     assert service.status()["deployment"]["state"] == "running"
     assert service.start("quick")[0] == 409
+
+
+def test_local_executor_pauses_only_when_it_trains_here_and_service_cleans_up(tmp_path, monkeypatch):
+    from wake_word_trainer import resources as module
+
+    active = {"llm.service", "tts.service"}
+    systemd(monkeypatch, active)
+    service = Resources(tmp_path, ["llm.service", "tts.service"])  # the service paused nothing yet
+    settings = {"project": str(tmp_path), "units": ["llm.service", "tts.service"], "resource_check": None}
+    monkeypatch.setenv(module.PAUSE_ENV, json.dumps(settings))
+    monkeypatch.setattr("wake_word_trainer.system_check.SystemCheck.after_pause", lambda self: [])
+    assert module.main(["pause"]) == 0
+    assert not active
+    # A crashed executor never resumes: the service's release still restores both.
+    service.release()
+    assert active == {"llm.service", "tts.service"}
+    assert not service.path.exists()
+
+
+def test_local_executor_resumes_and_refuses_when_vram_stays_occupied(tmp_path, monkeypatch):
+    from wake_word_trainer import resources as module
+
+    active = {"llm.service"}
+    systemd(monkeypatch, active)
+    settings = {"project": str(tmp_path), "units": ["llm.service"], "resource_check": None}
+    monkeypatch.setenv(module.PAUSE_ENV, json.dumps(settings))
+    monkeypatch.setattr("wake_word_trainer.system_check.SystemCheck.after_pause", lambda self: ["VRAM 2 GB"])
+    assert module.main(["pause"]) == 75
+    assert active == {"llm.service"}
+    monkeypatch.delenv(module.PAUSE_ENV)
+    assert module.main(["pause"]) == 0  # nothing configured: nothing to pause
+    assert module.main(["bogus"]) == 2

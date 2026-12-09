@@ -181,6 +181,7 @@ class Service:
         self.resources = Resources(self.project.root, config.get("pause_services") or [])
         self.resources.release()
         self.system = SystemCheck(config.get("resource_check"))
+        self.resource_check = config.get("resource_check")
         self.resource_warning = ""
         self.watcher: threading.Thread | None = None
         deployment_path = self.project.path("deployment.json")
@@ -225,6 +226,14 @@ class Service:
 
             reviewing = profile.get("kind") == "review"
             cpu_review = reviewing and profile.get("stt_device", "cpu") == "cpu"
+            # With an executor the GPU step may run on another host: pause local GPU
+            # services only when the run is granted this host (resources.PAUSE_ENV).
+            elsewhere = (
+                not reviewing
+                and profile.get("kind") != "benchmark"
+                and not profile.get("prepare_only")
+                and bool(self.project.config["training"]["executor"])
+            )
             if reviewing and not cpu_review and profile.get("stt_backend") != "torch_whisper":
                 return 400, {"error": "GPU-Prüfung benötigt torch_whisper"}
             if not cpu_review and not profile.get("prepare_only") and busy():
@@ -319,9 +328,9 @@ class Service:
             log = self.project.path("service.log").open("a", encoding="utf-8")
             try:
                 self.resources.release()
-                if not cpu_review:
+                if not cpu_review and not elsewhere:
                     self.resources.acquire()
-                problems = [] if cpu_review else self.system.after_pause()
+                problems = [] if cpu_review or elsewhere else self.system.after_pause()
                 if problems:
                     self.resources.release()
                     return 503, self._not_enough(problems)
@@ -342,6 +351,16 @@ class Service:
                 if cpu_review:
                     worker_environment.update(
                         CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", ROCR_VISIBLE_DEVICES="-1"
+                    )
+                if elsewhere:
+                    from .resources import PAUSE_ENV
+
+                    worker_environment[PAUSE_ENV] = json.dumps(
+                        {
+                            "project": str(self.project.root),
+                            "units": self.resources.units,
+                            "resource_check": self.resource_check,
+                        }
                     )
                 # Never inherit Python loader controls, including PYTHONHOME.
                 # GPU loader handling above remains governed by isolated_runtime.
