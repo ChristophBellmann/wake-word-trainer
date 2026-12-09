@@ -624,7 +624,9 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
                 return self.delegate.open(request, timeout=timeout)
             body = json.loads(request.data)
             posts.append(body)
-            return io.BytesIO(json.dumps({"category": "candidates", "sha256": body["sha256"]}).encode())
+            # The collector cuts the clip: new hash, the decided one as source_sha256.
+            answer = {"category": "candidates", "sha256": "c" * 64, "source_sha256": body["sha256"]}
+            return io.BytesIO(json.dumps(answer).encode())
 
     monkeypatch.setattr("wake_word_trainer.review.urllib.request.build_opener", Opener)
     result = run(

@@ -308,7 +308,8 @@ def run(
                     if (
                         not isinstance(applied, dict)
                         or applied.get("category") != expected
-                        or applied.get("sha256") != row["sha256"]
+                        # A cut wake word comes back with a new hash and names its source.
+                        or applied.get("source_sha256", applied.get("sha256")) != row["sha256"]
                     ):
                         raise ProjectError("Collector bestätigt die Entscheidung nicht")
                     row["application"] = {"state": "applied", "category": expected}
