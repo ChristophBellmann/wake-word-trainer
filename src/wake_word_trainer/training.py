@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
 import signal
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -115,6 +117,35 @@ def feature_sets(project: Project, downloads: Path) -> list[dict]:
     if not any(not item["truth"] and item["sampling_weight"] > 0 for item in sets):
         raise ProjectError("No negative features: run download (or generate negative phrases) first")
     return sets
+
+
+RECORDING_ROLES = ("train_positive", "eval_positive", "hard_positive", "train_negative", "eval_negative")
+
+
+def data_summary(project: Project, downloads: Path) -> dict:
+    """What a model learned from: data fingerprint, own recordings per role and device, sampling shares.
+
+    Written next to every round so each model stays traceable to its data, in
+    particular how much weight real satellite recordings had against public
+    corpora and synthetic speech.
+    """
+    check = json.loads(project.path("dataset-check.json").read_text(encoding="utf-8"))
+    recordings: Counter = Counter()
+    for line in project.path("dataset-manifest.jsonl").read_text(encoding="utf-8").splitlines():
+        item = json.loads(line)
+        if item["role"] in RECORDING_ROLES:
+            recordings[f"{item['role']}/{Path(item['path']).parent.name}"] += 1
+    shares = {}
+    for truth, side in ((True, "positive"), (False, "negative")):
+        sets = [s for s in feature_sets(project, downloads) if s["truth"] is truth and s["sampling_weight"] > 0]
+        total = sum(s["sampling_weight"] for s in sets)
+        shares[side] = {Path(s["features_dir"]).name: round(s["sampling_weight"] / total, 4) for s in sets}
+    return {
+        "training_fingerprint": check["training_fingerprint"],
+        "roles": check["roles"],
+        "recordings": dict(sorted(recordings.items())),
+        "sampling_shares": shares,
+    }
 
 
 def config(project: Project, downloads: Path) -> dict:

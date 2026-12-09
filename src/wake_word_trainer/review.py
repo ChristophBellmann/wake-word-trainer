@@ -158,14 +158,15 @@ def run(
 
     policy = load_policy(negative_policy) if negative_policy else None
     if policy and (not verification_model or not teachers):
-        raise ProjectError("Automatische Negativfreigabe benötigt zweite STT und geprüften Teacher")
+        raise ProjectError("Automatische Labelfreigabe benötigt zweite STT und geprüften Teacher")
     if policy and stt_backend != "torch_whisper":
         # Known phrases keep requiring Torch STT plus faster-whisper. The
-        # no-wake-word rule accepts two CPU models only when they differ.
-        if policy["no_wake_word"] is not True or verification_model == stt_model:
+        # no-wake-word and wake-word rules accept two CPU models only when they differ.
+        cpu_rules = policy["no_wake_word"] is True or policy["wake_word_positive"] is True
+        if not cpu_rules or verification_model == stt_model:
             raise ProjectError(
-                "Automatische Negativfreigabe benötigt Torch-STT oder die Regel no_wake_word mit zwei verschiedenen "
-                "STT-Modellen"
+                "Automatische Labelfreigabe benötigt Torch-STT oder die Regel no_wake_word bzw. wake_word_positive "
+                "mit zwei verschiedenen STT-Modellen"
             )
     stt_cache = stt_cache or project.path("models", "stt")
     snapshot = fetch(project, output, device, created_after, limit)
@@ -242,9 +243,11 @@ def run(
                 prefix = f"/api/wake_word_collector/export/{urllib.parse.quote(project.slug)}/review"
                 url = project.config["collector"]["url"].rstrip("/") + prefix
                 url += f"/{row['category']}/{row['device']}/{row['filename']}"
+                label = decision["decision"]
+                expected = {"negative": "negatives", "accept": "candidates"}[label]
                 body = {
                     "sha256": row["sha256"],
-                    "decision": "negative",
+                    "decision": label,
                     "review_id": output.name,
                     "teacher_hashes": decision["teacher_hashes"],
                     "reason": decision["reason"],
@@ -260,11 +263,11 @@ def run(
                         applied = _read_json(response)
                     if (
                         not isinstance(applied, dict)
-                        or applied.get("category") != "negatives"
+                        or applied.get("category") != expected
                         or applied.get("sha256") != row["sha256"]
                     ):
-                        raise ProjectError("Collector bestätigt Negativentscheidung nicht")
-                    row["application"] = {"state": "applied", "category": "negatives"}
+                        raise ProjectError("Collector bestätigt die Entscheidung nicht")
+                    row["application"] = {"state": "applied", "category": expected}
                 except (urllib.error.URLError, ProjectError, json.JSONDecodeError, UnicodeError, TimeoutError) as err:
                     row["application"] = {"state": "failed", "error": str(err)}
                 result["decisions"].append({"sha256": row["sha256"], **row["application"]})

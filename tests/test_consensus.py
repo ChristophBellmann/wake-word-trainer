@@ -351,3 +351,75 @@ def test_a_device_without_calibration_is_never_classified_by_the_no_wake_word_ru
     row = silent_trigger()
     row["device"] = "kitchen"
     assert decide(row, ["hey nova"], NO_WAKE_WORD_POLICY) == {"eligible": False, "reason": "device_not_calibrated"}
+
+
+# Positive rule: both STT models write the wake word, every teacher scores high. -
+
+POSITIVE_POLICY = {**NO_WAKE_WORD_POLICY, "wake_word_positive": True, "min_positive_teacher_score": 0.5}
+
+
+def spoken_wake_word(peak=0.97, transcript="Hey Nova!", verified="hey nova"):
+    row = silent_trigger()
+    row["transcript"], row["verification"]["transcript"] = transcript, verified
+    row["teachers"][0]["peak"] = peak
+    return row
+
+
+def test_positive_rule_needs_both_transcripts_and_high_teachers():
+    result = decide(spoken_wake_word(), ["hey nova"], POSITIVE_POLICY)
+    assert result["eligible"] is True and result["decision"] == "accept"
+    assert result["reason"] == "wake_word_teacher_stt_consensus" and result["teacher_hashes"] == [HASH]
+    # Any device: Whisper carries this decision, not a microphone-specific teacher.
+    other = spoken_wake_word()
+    other["device"] = "garage"
+    assert decide(other, ["hey nova"], POSITIVE_POLICY)["eligible"] is True
+    for row in (
+        spoken_wake_word(verified=""),
+        spoken_wake_word(transcript="Hey, Nowa."),  # protected spelling is no proof
+        spoken_wake_word(peak=0.49),
+        spoken_wake_word(peak=float("nan")),
+    ):
+        assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False
+
+
+def test_positive_rule_is_off_by_default_and_never_turns_into_a_negative():
+    assert decide(spoken_wake_word(), ["hey nova"], NO_WAKE_WORD_POLICY)["eligible"] is False
+    low = spoken_wake_word(peak=0.03)
+    assert decide(low, ["hey nova"], POSITIVE_POLICY) == {"eligible": False, "reason": "wake_word_or_disagreement"}
+
+
+def test_positive_rule_refuses_unknown_teachers_and_errors():
+    row = spoken_wake_word()
+    row["teachers"][0]["sha256"] = "b" * 64
+    assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False
+    row = spoken_wake_word()
+    row["verification"]["stt"]["error"] = "timeout"
+    assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False
+    row = spoken_wake_word()
+    row["category"] = "candidates"
+    assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False
+
+
+def test_policy_may_enable_only_the_positive_rule(tmp_path):
+    import yaml
+
+    path = tmp_path / "policy.yaml"
+    settings = {
+        "wake_word_positive": True,
+        "allowed_teacher_hashes": [HASH],
+        "teacher_calibrations": deepcopy(POLICY["teacher_calibrations"]),
+    }
+    path.write_text(yaml.safe_dump(settings))
+    loaded = load_policy(path)
+    assert loaded["min_positive_teacher_score"] == 0.5 and loaded["no_wake_word"] is False
+    assert decide(spoken_wake_word(), ["hey nova"], loaded)["eligible"] is True
+    assert decide(silent_trigger(), ["hey nova"], loaded)["eligible"] is False
+    for broken in (
+        {**settings, "wake_word_positive": "yes"},
+        {**settings, "min_positive_teacher_score": 0.05},  # not above max_teacher_score
+        {**settings, "min_positive_teacher_score": 1.5},
+        {**settings, "wake_word_positive": False},  # then known phrases are required again
+    ):
+        path.write_text(yaml.safe_dump(broken))
+        with pytest.raises(ProjectError):
+            load_policy(path)

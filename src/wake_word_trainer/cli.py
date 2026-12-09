@@ -205,7 +205,12 @@ def cmd_review(args: argparse.Namespace) -> None:
     except Exception as err:
         state.update(state="failed", ended_at=now(), exit_code=1, last_error=str(err), best_model_available=False)
         raise
-    message = f"{result['unique_clips']} Aufnahmen geprüft; {int(result.get('labels_changed', 0))} Negative übernommen"
+    applied = [d for d in result.get("decisions", []) if d.get("state") == "applied"]
+    positives = sum(d.get("category") == "candidates" for d in applied)
+    message = (
+        f"{result['unique_clips']} Aufnahmen geprüft; {len(applied) - positives} Negative, "
+        f"{positives} Aufrufe übernommen"
+    )
     state.update(
         state="completed", phase="done", ended_at=now(), exit_code=0, best_model_available=False, message=message
     )
@@ -368,6 +373,7 @@ def cmd_export(args: argparse.Namespace) -> None:
         raise ProjectError("No evaluation: run evaluate first")
     data = json.loads(report_path.read_text(encoding="utf-8"))
     data.pop("parity", None)
+    data.pop("training_data", None)
     report = Report(**data)
     manifest = export(project, _model(project), report)
     print(f"Exported {manifest} and {manifest.with_suffix('.tflite')}\n")

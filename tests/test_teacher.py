@@ -74,7 +74,7 @@ def test_teacher_refuses_train_eval_leakage(tmp_path):
     for split in ("train", "eval"):
         audio.write(project.recordings / split / "room" / "p.wav", np.ones(24000) * 0.1)
         audio.write(project.recordings / "negative" / split / "room" / "n.wav", np.ones(24000) * 0.01)
-    with pytest.raises(ProjectError, match="identischer Inhalt"):
+    with pytest.raises(ProjectError, match="Training/Bewertung-Überschneidungen"):
         train(project, epochs=1, device="cpu")
 
 

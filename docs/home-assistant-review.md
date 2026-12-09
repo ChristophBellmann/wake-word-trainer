@@ -279,6 +279,33 @@ Grenze liegen. Die Regel erfasst die leichten Fälle. Auslösungen, die auch
 den Teacher täuschen, bleiben zur Prüfung stehen; gerade sie sind die
 wertvollsten Trainingsbeispiele.
 
+### Echte Aufrufe übernehmen (ab Trainer 0.7.0, Collector 0.6.0)
+
+Die Gegenrichtung gilt für Aufrufe, die Whisper klar hört. Mit
+`wake_word_positive: true` übernimmt die Prüfung eine Auslösung als Aufruf,
+wenn **beide** STT-Modelle eine Projekt- oder TTS-Schreibweise des
+Aktivierungsworts schreiben und **jeder** freigegebene, kalibrierte Teacher
+mindestens `min_positive_teacher_score` liefert (Standard 0,5):
+
+```yaml
+wake_word_positive: true
+min_positive_teacher_score: 0.5
+allowed_teacher_hashes: ["<SHA-256 des geprüften Teachers>"]
+teacher_calibrations:
+  "<SHA-256 des geprüften Teachers>":
+    target_phrases: [hey nova]
+    evidence: private-reviews/teacher-validation.json
+```
+
+Hier entscheidet der Text, und die Teacher haben ein Vetorecht. Whisper
+verfehlt viele echte Aufrufe, schreibt aber in Fehlauslösungen praktisch nie
+das Aktivierungswort. Weil die Regel nicht am Mikrofon des Teachers hängt,
+braucht sie keine Geräteliste. `protected_phrases` und Teacher-Ziele zählen
+nicht als Beweis, nur die Phrasen des Projekts. Vor dem Einschalten an
+eigenen bestätigten Negativen prüfen, dass kein einziges beide Bedingungen
+erfüllt. Der Collector braucht dafür seine eigene Option für Aufruf-Entscheidungen.
+Leise oder undeutliche Aufrufe bleiben unter **Zu prüfen**.
+
 Für diese Schreibwirkung muss der eingesetzte Collector die Negativentscheidung
 per POST an der Audio-Review-Route unterstützen. Nur `triggers` sind erlaubt.
 Vor Aktivierung die Collector-Implementierung gemeinsam prüfen: unveränderter
@@ -289,7 +316,7 @@ Vertrag nicht.
 
 Der Trainer folgt auch beim POST keinem Redirect und liest wie beim GET
 höchstens 8 MiB JSON-Antwort. Nur eine passende Bestätigung mit Kategorie
-`negatives` und dem unveränderten SHA-256 gilt als übernommen. Bei einer zu
+`negatives` bzw. `candidates` und dem unveränderten SHA-256 gilt als übernommen. Bei einer zu
 großen, ungültigen oder widersprüchlichen Antwort wird kein Erfolg gemeldet.
 Ein Antwortfehler nach dem POST beweist jedoch nicht, dass der Collector noch
 nichts geändert hat; vor einer Wiederholung dessen Stand abgleichen.

@@ -526,7 +526,8 @@ def test_no_wake_word_policy_posts_its_own_reason_with_two_cpu_models(tmp_path, 
                 return self.delegate.open(request, timeout=timeout)
             body = json.loads(request.data)
             posts.append(body)
-            return io.BytesIO(json.dumps({"category": "negatives", "sha256": body["sha256"]}).encode())
+            category = {"negative": "negatives", "accept": "candidates"}[body["decision"]]
+            return io.BytesIO(json.dumps({"category": category, "sha256": body["sha256"]}).encode())
 
     monkeypatch.setattr("wake_word_trainer.review.urllib.request.build_opener", Opener)
     result = run(
@@ -561,6 +562,62 @@ def test_no_wake_word_policy_posts_its_own_reason_with_two_cpu_models(tmp_path, 
 def test_cpu_only_policy_needs_the_no_wake_word_rule_and_two_different_models(tmp_path, server, changes, arguments):
     project, _, _ = setup_collector(tmp_path, server)
     policy, _ = no_wake_word_policy(tmp_path, **changes)
-    with pytest.raises(ProjectError, match="Automatische Negativfreigabe"):
+    with pytest.raises(ProjectError, match="Automatische Labelfreigabe"):
         run(project, tmp_path / "snapshot", teachers=[tmp_path / "approved.pt"], negative_policy=policy, **arguments)
     assert not (tmp_path / "snapshot").exists()
+
+
+@pytest.mark.parametrize("case", ["both_hear_it", "one_hears_it", "teacher_low", "rule_off"])
+def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, server, monkeypatch, case):
+    import io
+    import urllib.request
+
+    project, _, _ = setup_collector(tmp_path, server)
+    policy, teacher_hash = no_wake_word_policy(tmp_path, wake_word_positive=case != "rule_off")
+
+    def audit(shadow, sources, output, *args, **kwargs):
+        output.mkdir()
+        snapshot = json.loads((sources[0][1].parent / "snapshot.json").read_text())
+        heard = {"transcript": "Hey Nova!", "words": [], "stt": {"backend": "faster_whisper", "segments": []}}
+        row = {
+            "sha256": snapshot["clips"][0]["sha256"],
+            **heard,
+            "verification": {**heard, "transcript": "" if case == "one_hears_it" else "hey nova"},
+            "teachers": [
+                {"sha256": teacher_hash, "peak": 0.2 if case == "teacher_low" else 0.97, "target_phrases": ["hey nova"]}
+            ],
+            "scores": [],
+            "findings": [],
+        }
+        (output / "clips.jsonl").write_text(json.dumps(row) + "\n")
+        return {"unique_clips": 1, "findings": {}}
+
+    monkeypatch.setattr("wake_word_trainer.audit.run", audit)
+    real_builder = urllib.request.build_opener
+    posts = []
+
+    class Opener:
+        def __init__(self, *handlers):
+            self.delegate = real_builder(*handlers)
+
+        def open(self, request, timeout):
+            if request.get_method() != "POST":
+                return self.delegate.open(request, timeout=timeout)
+            body = json.loads(request.data)
+            posts.append(body)
+            return io.BytesIO(json.dumps({"category": "candidates", "sha256": body["sha256"]}).encode())
+
+    monkeypatch.setattr("wake_word_trainer.review.urllib.request.build_opener", Opener)
+    result = run(
+        project,
+        tmp_path / "snapshot",
+        stt_model="large-v3",
+        verification_model="medium",
+        teachers=[tmp_path / "approved.pt"],
+        negative_policy=policy,
+    )
+    if case == "both_hear_it":
+        assert [(p["decision"], p["reason"]) for p in posts] == [("accept", "wake_word_teacher_stt_consensus")]
+        assert result["decisions"] == [{"sha256": posts[0]["sha256"], "state": "applied", "category": "candidates"}]
+    else:
+        assert posts == [] and result["labels_changed"] == 0

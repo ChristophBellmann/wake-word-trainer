@@ -1,4 +1,8 @@
-"""Begrenzte Negativfreigabe: zwei STT und geprüfter Teacher; bekannte Phrase oder kein Aktivierungswort."""
+"""Begrenzte Labelfreigabe aus zwei STT und geprüften Teachern.
+
+Negativ: bekannte Phrase oder kein Aktivierungswort bei niedrigem Teacher.
+Positiv: beide STT schreiben das Aktivierungswort und jeder Teacher liegt hoch.
+"""
 
 from __future__ import annotations
 
@@ -26,10 +30,15 @@ def load_policy(path: Path) -> dict:
         "no_wake_word",
         "no_wake_word_devices",
         "protected_phrases",
+        "wake_word_positive",
+        "min_positive_teacher_score",
     }
     if set(policy) - allowed:
         raise ProjectError("Unbekannte Einstellung in Negativrichtlinie")
     phrases = policy.get("known_negative_phrases", [])
+    positive = policy.get("wake_word_positive", False)
+    if not isinstance(positive, bool):
+        raise ProjectError("wake_word_positive in der Richtlinie muss true oder false sein")
     hashes = policy.get("allowed_teacher_hashes", [])
     no_wake_word = policy.get("no_wake_word", False)
     if not isinstance(no_wake_word, bool):
@@ -52,8 +61,8 @@ def load_policy(path: Path) -> dict:
         raise ProjectError("no_wake_word benötigt no_wake_word_devices mit den kalibrierten Collector-Geräten")
     if (
         not isinstance(phrases, list)
-        # Without the explicit no-wake-word rule a policy needs known phrases.
-        or not (0 if no_wake_word else 1) <= len(phrases) <= 100
+        # Without an explicit no-wake-word or positive rule a policy needs known phrases.
+        or not (0 if no_wake_word or positive else 1) <= len(phrases) <= 100
         or any(not isinstance(p, str) or not tokens(p) or len(p) > 200 for p in phrases)
     ):
         raise ProjectError("Negativrichtlinie benötigt bekannte negative Phrasen")
@@ -84,9 +93,11 @@ def load_policy(path: Path) -> dict:
         "no_wake_word": False,
         "no_wake_word_devices": [],
         "protected_phrases": [],
+        "wake_word_positive": False,
+        "min_positive_teacher_score": 0.5,
         **policy,
     }
-    for key in ("min_word_probability", "max_teacher_score"):
+    for key in ("min_word_probability", "max_teacher_score", "min_positive_teacher_score"):
         value = result[key]
         if (
             isinstance(value, bool)
@@ -95,6 +106,8 @@ def load_policy(path: Path) -> dict:
             or not 0 <= value <= 1
         ):
             raise ProjectError("Ungültige Konfidenzgrenze in Negativrichtlinie")
+    if result["min_positive_teacher_score"] <= result["max_teacher_score"]:
+        raise ProjectError("min_positive_teacher_score muss über max_teacher_score liegen")
     return result
 
 
@@ -138,11 +151,17 @@ def _confident(result: dict, minimum: float) -> bool:
 
 NO_WAKE_WORD = "no_wake_word_teacher_stt_consensus"
 KNOWN_NEGATIVE = "known_negative_teacher_stt_consensus"
-REASONS = {KNOWN_NEGATIVE, NO_WAKE_WORD}
+WAKE_WORD = "wake_word_teacher_stt_consensus"
+REASONS = {KNOWN_NEGATIVE, NO_WAKE_WORD, WAKE_WORD}
 
 
-def _teachers(row: dict, positive_phrases: list[str], policy: dict) -> tuple[dict | None, list[str]]:
-    """Every teacher must be approved, calibrated for the project targets and score low."""
+def _teachers(
+    row: dict, positive_phrases: list[str], policy: dict, minimum: float | None = None
+) -> tuple[dict | None, list[str]]:
+    """Every teacher must be approved, calibrated for the project targets and score low.
+
+    With ``minimum`` every teacher must instead score at least that value.
+    """
     unclear = {"eligible": False, "reason": "requires_review"}
     teachers = row.get("teachers")
     if not isinstance(teachers, list) or not teachers:
@@ -170,7 +189,8 @@ def _teachers(row: dict, positive_phrases: list[str], policy: dict) -> tuple[dic
             return {"eligible": False, "reason": "teacher_target_or_calibration_unclear"}, []
         protected.extend(teacher["target_phrases"])
         value = teacher.get("peak")
-        if not _number(value) or not 0 <= value <= policy["max_teacher_score"]:
+        low, high = (0, policy["max_teacher_score"]) if minimum is None else (minimum, 1)
+        if not _number(value) or not low <= value <= high:
             return unclear, []
     return None, protected
 
@@ -209,7 +229,42 @@ def _no_wake_word(row: dict, positive_phrases: list[str], policy: dict) -> dict:
     teachers = row["teachers"]
     return {
         "eligible": True,
+        "decision": "negative",
         "reason": NO_WAKE_WORD,
+        "teacher_hashes": [t["sha256"] for t in teachers],
+        "teacher_calibrations": {t["sha256"]: policy["teacher_calibrations"][t["sha256"]] for t in teachers},
+    }
+
+
+def _wake_word(row: dict, positive_phrases: list[str], policy: dict) -> dict:
+    """Both STT models write a project wake word and every calibrated teacher scores high.
+
+    Whisper misses most real wake words but practically never writes one into
+    a false activation: here the text decides and the teachers can veto. Only
+    the project's own phrases count, not teacher targets or protected spellings.
+    """
+    result = {"eligible": False, "reason": "requires_review"}
+    if row.get("error") or row.get("category") != "triggers":
+        return result
+    verification = row.get("verification")
+    if not isinstance(verification, dict) or verification.get("error"):
+        return result
+    for observation in (row, verification):
+        stt = observation.get("stt")
+        if not isinstance(stt, dict) or stt.get("error") or not isinstance(stt.get("backend"), str):
+            return result
+        if not isinstance(observation.get("transcript"), str):
+            return result
+        if not transcript_matches(observation["transcript"], positive_phrases):
+            return result
+    blocked, _ = _teachers(row, positive_phrases, policy, policy["min_positive_teacher_score"])
+    if blocked:
+        return blocked
+    teachers = row["teachers"]
+    return {
+        "eligible": True,
+        "decision": "accept",
+        "reason": WAKE_WORD,
         "teacher_hashes": [t["sha256"] for t in teachers],
         "teacher_calibrations": {t["sha256"]: policy["teacher_calibrations"][t["sha256"]] for t in teachers},
     }
@@ -218,6 +273,10 @@ def _no_wake_word(row: dict, positive_phrases: list[str], policy: dict) -> dict:
 def decide(row: dict, positive_phrases: list[str], policy: dict) -> dict:
     if row.get("origin_ambiguous"):
         return {"eligible": False, "reason": "ambiguous_origin"}
+    if policy.get("wake_word_positive") is True:
+        positive = _wake_word(row, positive_phrases, policy)
+        if positive["eligible"]:
+            return positive
     known = _known_phrase(row, positive_phrases, policy)
     if known["eligible"] or policy.get("no_wake_word") is not True:
         return known
@@ -254,6 +313,7 @@ def _known_phrase(row: dict, positive_phrases: list[str], policy: dict) -> dict:
         if tokens(texts[0]) == tokens(phrase):
             return {
                 "eligible": True,
+                "decision": "negative",
                 "reason": KNOWN_NEGATIVE,
                 "phrase": phrase,
                 "teacher_hashes": [t["sha256"] for t in teachers],

@@ -129,3 +129,32 @@ def test_report_counts_satellite_false_activations_separately(tmp_path):
     assert (result.own_negatives, result.own_negatives_triggered) == (4, 2)
     assert (result.satellite_negatives, result.satellite_negatives_triggered) == (2, 1)
     assert result.summary().endswith("2 of 4 own non-wake-word recordings trigger (1 of 2 from the satellites)")
+
+
+def test_data_summary_traces_recordings_per_device_and_sampling_shares(tmp_path):
+    import json
+
+    from wake_word_trainer.training import data_summary
+
+    project = Project.create(tmp_path / "p", "Hey Nova")
+    for name in ("own", "tts", "own_negative", "satellite_negative"):
+        (project.features / name).mkdir(parents=True)
+    downloads = tmp_path / "downloads"
+    (downloads / "negative_datasets" / "speech").mkdir(parents=True)
+    project.path("dataset-check.json").write_text(
+        json.dumps({"training_fingerprint": "f" * 64, "roles": {"train_negative": 3}})
+    )
+    rows = [
+        {"role": "train_negative", "path": str(project.recordings / "negative/train/kitchen/a.wav")},
+        {"role": "train_negative", "path": str(project.recordings / "negative/train/kitchen/b.wav")},
+        {"role": "train_negative", "path": str(project.recordings / "negative/train/local/c.wav")},
+        {"role": "speech", "path": "/elsewhere/speech.wav"},
+    ]
+    project.path("dataset-manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    summary = data_summary(project, downloads)
+    assert summary["training_fingerprint"] == "f" * 64
+    assert summary["recordings"] == {"train_negative/kitchen": 2, "train_negative/local": 1}
+    negative = summary["sampling_shares"]["negative"]
+    assert set(negative) == {"own_negative", "satellite_negative", "speech"}
+    assert sum(negative.values()) == pytest.approx(1, abs=1e-3)
+    assert sum(summary["sampling_shares"]["positive"].values()) == pytest.approx(1, abs=1e-3)

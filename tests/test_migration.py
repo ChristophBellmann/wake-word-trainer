@@ -132,6 +132,7 @@ def test_evaluation_audio_is_clean_and_speech_holdouts_are_distinct(tmp_path, mo
 def test_rejected_round_restores_weights_before_the_next_training(tmp_path, monkeypatch):
     project = Project.create(tmp_path / "p", "Hey Nova", training={"mining_rounds": 2})
     monkeypatch.setattr(pipeline, "build", lambda *a: {})
+    monkeypatch.setattr(pipeline, "data_summary", lambda *a: {"training_fingerprint": "f" * 64})
     monkeypatch.setattr(pipeline.mining, "reset", lambda *a: None)
     monkeypatch.setattr(pipeline.mining, "mine", lambda *a: None)
     monkeypatch.setattr(pipeline, "export", lambda *a: project.path("export", "hey_nova.json"))
@@ -188,6 +189,7 @@ def test_first_round_without_viable_cutoff_fails_clearly_and_preserves_export(tm
     candidate = tmp_path / "candidate.tflite"
     candidate.write_bytes(b"candidate")
     monkeypatch.setattr(pipeline, "build", lambda *a: {})
+    monkeypatch.setattr(pipeline, "data_summary", lambda *a: {"training_fingerprint": "f" * 64})
     monkeypatch.setattr(pipeline.mining, "reset", lambda *a: None)
     monkeypatch.setattr(pipeline, "train", lambda *a, **kw: candidate)
     monkeypatch.setattr(

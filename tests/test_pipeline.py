@@ -85,6 +85,9 @@ def test_train_evaluate_export(tmp_path):
         assert (project / "features" / name / "training").is_dir(), name
 
     report = json.loads((project / "report.json").read_text())
+    shares = report["training_data"]["sampling_shares"]
+    assert sum(shares["negative"].values()) == pytest.approx(1, abs=1e-3)
+    assert report["training_data"]["training_fingerprint"]
     print(json.dumps({k: v for k, v in report.items() if k != "curve"}, indent=2))
     assert report["positive_source"] == "own" and report["positives"] > 5
     assert report["own_negatives"] > 0 and report["own_negatives_triggered"] is not None

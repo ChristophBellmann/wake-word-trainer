@@ -88,7 +88,11 @@ und oberhalb von `evaluation.min_probability_cutoff`. Sie wird als
 kann Fehlalarme reduzieren und gleichzeitig echte Aufrufe verlieren.
 
 `report.json` enthält die ganze Kurve, verpasste Positive und ausgelöste
-Negative. Auffällige Aufnahmen anhören, Herkunft und Label prüfen; schlecht
+Negative. Unter `training_data` stehen je Runde der Datenfingerabdruck, die
+eigenen Aufnahmen je Rolle und Gerät und die Sampling-Anteile aller positiven
+und negativen Quellen. So bleibt nachvollziehbar, wie viel Gewicht echte
+Satellitenaufnahmen gegenüber öffentlichen Korpora und synthetischer
+Sprache hatten. Auffällige Aufnahmen anhören, Herkunft und Label prüfen; schlecht
 erkannte echte Aufrufe dürfen nicht nur zur Verbesserung der Zahl entfernt
 werden. Ein zur Checkpoint-Auswahl verwendeter Bestand ist keine unabhängige
 abschließende Prüfung.

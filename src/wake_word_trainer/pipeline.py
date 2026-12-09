@@ -24,7 +24,7 @@ from .gpu import lease
 from .project import Project, ProjectError
 from .recordings import fetch
 from .state import State, now
-from .training import TFLITE, train
+from .training import TFLITE, data_summary, train
 from .tts import generate
 
 Log = Callable[[str], None]
@@ -155,12 +155,15 @@ def _run(
         rounds_dir.mkdir(parents=True, exist_ok=True)
         best: Report | None = None
         best_round = 0
+        training_data: dict[int, dict] = {}
         for number in range(1, total + 1):
             state.update(round_current=number, step_current=0)
             if number > 1:
                 state.update(phase="mine")
                 mining.mine(project, rounds_dir / f"round{best_round:02d}.tflite", downloads, number, log)
             state.update(phase="train")
+            training_data[number] = data_summary(project, downloads)
+            log(f"Training data: {json.dumps(training_data[number].get('sampling_shares'))}")
             model = train(
                 project,
                 downloads,
@@ -172,7 +175,9 @@ def _run(
             report = evaluate(project, model, downloads)
             log(f"Round {number}: {report.summary()}")
             shutil.copyfile(model, rounds_dir / f"round{number:02d}.tflite")
-            (rounds_dir / f"round{number:02d}.json").write_text(json.dumps(asdict(report), indent=2))
+            (rounds_dir / f"round{number:02d}.json").write_text(
+                json.dumps({**asdict(report), "training_data": training_data[number]}, indent=2)
+            )
             if best is None and report.probability_cutoff is None:
                 raise ProjectError(report.summary())
             if better(report, best):
@@ -194,7 +199,9 @@ def _run(
         assert best is not None
         state.update(phase="export")
         best_model = rounds_dir / f"round{best_round:02d}.tflite"
-        project.path("report.json").write_text(json.dumps(asdict(best), indent=2), encoding="utf-8")
+        project.path("report.json").write_text(
+            json.dumps({**asdict(best), "training_data": training_data[best_round]}, indent=2), encoding="utf-8"
+        )
         if best.probability_cutoff is None:
             raise ProjectError(best.summary())
         if not best.recall:
