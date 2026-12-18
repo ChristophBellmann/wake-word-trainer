@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from wake_word_trainer import training_worker
+from wake_word_trainer.gpu import busy, lease
 from wake_word_trainer.project import Project, ProjectError
 from wake_word_trainer.training import TFLITE, _stream, train
 
@@ -160,7 +161,7 @@ def test_data_summary_traces_recordings_per_device_and_sampling_shares(tmp_path)
     assert sum(summary["sampling_shares"]["positive"].values()) == pytest.approx(1, abs=1e-3)
 
 
-def test_executor_gets_the_worker_command_but_not_the_local_gpu_lease(tmp_path):
+def test_executor_gets_the_worker_command_with_the_local_gpu_lease(tmp_path):
     project = Project.create(tmp_path / "p", "Hey Nova")
     project.config["training"]["executor"] = ["/opt/queue/run"]
     (project.features / "own").mkdir(parents=True)
@@ -175,11 +176,42 @@ def test_executor_gets_the_worker_command_but_not_the_local_gpu_lease(tmp_path):
 
     class Lease:
         def fileno(self):
-            raise AssertionError("the local lease stays with the trainer")
+            return 7
 
     model = train(project, tmp_path / "downloads", runner=run, gpu_handle=Lease())
     assert calls[0][:2] == ["/opt/queue/run", sys.executable]
-    assert "--gpu-lock-fd" not in calls[0] and model == project.model_dir / TFLITE
+    worker = calls[0].index("wake_word_trainer.training_worker")
+    assert calls[0][worker + 1 : worker + 3] == ["--gpu-lock-fd", "7"]
+    assert model == project.model_dir / TFLITE
+
+
+def test_executor_worker_on_the_trainer_host_shares_the_pipeline_lease(tmp_path):
+    # Regression of 0.7.1: the pipeline kept its lease but did not hand it to the
+    # executor, so a worker run on the trainer's own host locked it a second time
+    # and failed with "GPU wird bereits ... belegt".
+    path = tmp_path / "gpu.lock"
+    worker = (
+        "import sys; from pathlib import Path; from wake_word_trainer.gpu import lease\n"
+        "fd = int(sys.argv[sys.argv.index('--gpu-lock-fd') + 1]) if '--gpu-lock-fd' in sys.argv else None\n"
+        "with lease('student-training', Path(sys.argv[1]), inherited_fd=fd):\n"
+        "    print('Step #1', flush=True)\n"
+    )
+    # Like a queue on the trainer's host: run the worker command, keep the descriptor open.
+    executor = (
+        "import subprocess, sys\n"
+        "argv = sys.argv[1:]\n"
+        "fds = (int(argv[argv.index('--gpu-lock-fd') + 1]),) if '--gpu-lock-fd' in argv else ()\n"
+        "sys.exit(subprocess.run(argv, pass_fds=fds).returncode)\n"
+    )
+    steps = []
+    with lease("training-pipeline", path) as handle:
+        shared = [sys.executable, "-c", executor, sys.executable, "-c", worker, str(path)]
+        delegated = [*shared, "--gpu-lock-fd", str(handle.fileno())]
+        assert _stream(delegated, tmp_path / "training.log", steps.append, handle) == 0
+        assert steps == [1]
+        assert _stream(shared, tmp_path / "training.log", None) != 0
+        assert busy(path)
+    assert not busy(path)
 
 
 @pytest.mark.parametrize("executor", ["run", ["relative/run"], [""], [7]])

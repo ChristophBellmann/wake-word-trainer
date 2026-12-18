@@ -237,6 +237,14 @@ seine lokale Sperre trotzdem für den ganzen Lauf: Andere Dienste auf seinem
 Rechner, etwa eine Standby- oder Modellsteuerung, erkennen daran ein laufendes
 Training, auch wenn die GPU-Arbeit woanders stattfindet.
 
+Der Workerbefehl nennt diese Sperre als geerbten Dateideskriptor
+(`--gpu-lock-fd N`). Startet das Programm den Worker auf dem Trainerrechner
+selbst, hält es den Deskriptor für ihn offen (etwa mit `pass_fds`). Der Worker
+teilt dann die Belegung des Trainers, statt sie ein zweites Mal anzufordern;
+ohne den Deskriptor bricht er mit „GPU wird bereits … belegt“ ab. Auf einem
+anderen Rechner entfernt das Programm die Option samt Wert, denn die Sperre
+gilt nur für den Trainerrechner.
+
 Die GPU-Dienste aus `pause_services` (etwa ein lokales Sprachmodell) pausiert
 der Dienst mit Executor nicht schon beim Start, denn die GPU-Arbeit kann auf
 einem anderen Rechner landen. Er gibt die Einstellungen in der Umgebung

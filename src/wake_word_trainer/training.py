@@ -281,10 +281,9 @@ def train(
     ]
     seed = project.config["training"].get("seed")
     executor = project.config["training"]["executor"]
-    if executor:
-        # The executor reserves the GPU itself. The pipeline keeps its local lease
-        # (this trainer is active here) but does not hand it to another host.
-        gpu_handle = None
+    # An executor gets the local lease as an inherited descriptor, too: a worker it
+    # runs on this host shares the pipeline's lease instead of locking it a second time.
+    # On another host the executor drops the option; the lease only guards this host.
     if gpu_handle is not None:
         command[5:5] = ["--gpu-lock-fd", str(gpu_handle.fileno())]
     if project.config["training"]["early_stopping_patience"] or project.config["training"]["lr_patience"]:
