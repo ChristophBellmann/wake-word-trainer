@@ -31,12 +31,13 @@ Ein zum getesteten Trainingsbackend passender 2.20-Aufbau ist beispielsweise:
 python3 -m venv .venv
 . .venv/bin/activate
 pip install 'tensorflow[and-cuda]==2.20.*' 'numpy==1.26.4'
-pip install 'wake-word-trainer[train,tts] @ git+https://github.com/ChristophBellmann/wake-word-trainer' 'pyarrow<26'
+pip install 'wake-word-trainer[train,tts] @ git+https://github.com/ChristophBellmann/wake-word-trainer' 'pyarrow<26' 'keras<3.16'
 ```
 
-pyarrow ab 26 (über `datasets`) setzt NumPy 2 voraus, ohne es als
-Abhängigkeit anzugeben. pip übersieht dann den Konflikt mit NumPy 1.26.4, und
-der Import scheitert erst beim Training. Daher `pyarrow<26`.
+pyarrow ab 26 (über `datasets`) und Keras ab 3.16 setzen NumPy 2 voraus, ohne
+es als Abhängigkeit anzugeben. pip übersieht dann den Konflikt mit NumPy 1.26.4.
+Der Fehler zeigt sich erst beim Training: pyarrow scheitert beim Import, Keras
+bei `save_weights`. Daher `pyarrow<26` und `keras<3.16`.
 
 Alternativ als Container: `deploy/cuda/Dockerfile` baut dieselbe Umgebung
 (TensorFlow 2.20 mit CUDA-Wheels, Trainer mit `train`). Der GPU-Start ist auf
