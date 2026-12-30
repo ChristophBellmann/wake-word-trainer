@@ -56,6 +56,7 @@ class Report:
     satellite_negatives_triggered: int | None = None
     # None on old reports: never retroactively claim the new event semantics.
     ambient_event_counting: dict | None = None
+    device_points: list[dict] = field(default_factory=list)
 
     def summary(self) -> str:
         if self.probability_cutoff is None:
@@ -275,6 +276,40 @@ class Measurement:
         )
 
 
+def device_features(features: np.ndarray) -> np.ndarray:
+    """Reproduce ESPHome micro_wake_word's integer microfrontend conversion."""
+    if features.ndim != 2 or features.shape[1] != 40:
+        raise ProjectError("Expected 40 microfrontend bins")
+    if features.dtype == np.uint16:
+        raw = features.astype(np.int32)
+    elif np.issubdtype(features.dtype, np.floating):
+        # generate_features_for_clip returns raw * 10 / 256, unlike the raw ambient sets.
+        values = features * 25.6
+        if not np.all(np.isfinite(values) & (values >= 0) & (values <= 65535)):
+            raise ProjectError("Invalid scaled microfrontend features")
+        raw = np.rint(values).astype(np.int32)
+        if not np.allclose(features, raw * 0.0390625, rtol=0, atol=1e-5):
+            raise ProjectError("Unknown microfrontend scaling")
+    else:
+        raise ProjectError("Expected raw uint16 or scaled microfrontend features")
+    return np.clip((raw * 256 + 333) // 666 - 128, -128, 127).astype(np.int8)
+
+
+def stream(model_path: Path, features: np.ndarray, *, device: bool) -> np.ndarray:
+    """Start independent recordings with empty streaming state, never reset within a track."""
+    from microwakeword.inference import Model
+
+    model = Model(str(model_path))
+    if device:
+        if not getattr(model, "is_quantized_model", False):
+            raise ProjectError("Device cutoffs require a quantized ESPHome model")
+        features = device_features(features)
+    predictions = np.asarray(model.predict_spectrogram(features))
+    if not np.isfinite(predictions).all():
+        raise ProjectError("Invalid model predictions")
+    return predictions
+
+
 def measure(project: Project, model_path: Path, downloads: Path, window: int, ambient_extra: Iterable[Path] = ()):
     from microwakeword.audio.audio_utils import generate_features_for_clip
     from microwakeword.inference import Model
@@ -282,10 +317,11 @@ def measure(project: Project, model_path: Path, downloads: Path, window: int, am
     # A streaming model takes `stride` feature frames per inference: that is its input length.
     model = Model(str(model_path))
     quantized = getattr(model, "is_quantized_model", False)
+    device = bool(project.config["evaluation"].get("device_cutoffs"))
 
     def scores(spectrogram: np.ndarray) -> np.ndarray:
         return moving_average(
-            np.asarray(model.predict_spectrogram(spectrogram)),
+            stream(model_path, spectrogram, device=device),
             window,
             quantized=quantized,
         )
@@ -298,11 +334,10 @@ def measure(project: Project, model_path: Path, downloads: Path, window: int, am
 
     positives, source = _positives(project)
     negatives = audio.wavs(project.recordings / "negative" / "eval")
-    # Model.predict_spectrogram scales raw uint16 microfrontend features itself.
-    # Preserve the dtype: casting here would make it skip that conversion.
+    # Preserve the input dtype until the raw/scaled microfrontend conversion.
     ambient = _ambient_tracks(downloads, ambient_extra)
     faph, hours = false_accepts_per_hour(
-        (np.asarray(model.predict_spectrogram(track)) for track in ambient),
+        (stream(model_path, track, device=device) for track in ambient),
         window=window,
         stride=model.stride,
         quantized=quantized,
@@ -327,9 +362,31 @@ def measure(project: Project, model_path: Path, downloads: Path, window: int, am
             "vad_gate": "always_open",
             "stop_after_detection": False,
             "reset_per_track": True,
+            "input_conversion": "esphome_int8" if device else "model",
             "duration_basis": "feature_frames",
         },
     )
+
+
+def device_point(m: Measurement, code: int) -> dict:
+    """Exact counts at an override used on the device, independent of manifest tuning."""
+
+    def counts(paths, peaks):
+        groups = {}
+        for path, peak in zip(paths, peaks, strict=True):
+            group = groups.setdefault(path.parent.name, {"clips": 0, "triggered": 0})
+            group["clips"] += 1
+            group["triggered"] += int(peak > CUTOFFS[code])
+        return groups
+
+    return {
+        "code": code,
+        "window": m.window,
+        "positives": counts(m.positives, m.positive_peaks),
+        "negatives": counts(m.negatives, m.negative_peaks),
+        "ambient_events": round(float(m.faph[code]) * m.hours),
+        "ambient_hours": m.hours,
+    }
 
 
 def report(project: Project, m: Measurement, index: int | None, budget: float) -> Report:
@@ -354,6 +411,9 @@ def report(project: Project, m: Measurement, index: int | None, budget: float) -
         own_negatives=len(m.negatives),
         satellite_negatives=sum(path.parent.name != LOCAL for path in m.negatives),
         ambient_event_counting=m.ambient_event_counting,
+        device_points=[
+            device_point(m, code) for code in project.config.get("evaluation", {}).get("device_cutoffs", [])
+        ],
     )
     if index is not None:
         cutoff = CUTOFFS[index]
@@ -396,7 +456,7 @@ def compare(project: Project, models: list[Path], downloads: Path) -> list[dict]
         window = int(micro.get("sliding_window_size", settings["sliding_window_size"]))
         m = measure(project, model_path, downloads, window)
         row = {"model": str(model_path), "budget": asdict(report(project, m, m.choose(settings), budget))}
-        if "probability_cutoff" in micro:
+        if "probability_cutoff" in micro and (not settings.get("device_cutoffs") or "sliding_window_size" in micro):
             index = round(float(micro["probability_cutoff"]) * 255)
             row["own_cutoff"] = asdict(report(project, m, index, budget))
         rows.append(row)

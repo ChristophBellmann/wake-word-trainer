@@ -32,7 +32,7 @@ DEFAULTS: dict[str, Any] = {
     "slug": "",
     "language": "en",
     # Own recordings: the Wake Word Collector export and/or local folders of 16 kHz WAVs.
-    "collector": {"url": "", "token_file": ""},
+    "collector": {"url": "", "token_file": "", "excluded_sha256": []},
     "recordings": {
         "folders": [],
         # Difficult but correct examples (far away, fast, unusual): trained with extra weight.
@@ -107,6 +107,8 @@ DEFAULTS: dict[str, Any] = {
         "negative_class_weight": 20.0,
         # How often each own training recording is augmented differently.
         "own_repeat": 8,
+        # Trigger recordings end shortly after the activation on some satellites.
+        "satellite_negative_tail": False,
         # Sampling weights in the training batches.
         "weights": {
             "own": 3.0,
@@ -139,8 +141,10 @@ DEFAULTS: dict[str, Any] = {
         # Share of your own held-out non-wake-word recordings that may still trigger.
         "max_own_negative_share": 0.05,
         "sliding_window_size": 5,
+        # Optional ESPHome overrides, active sensitivity first (uint8 codes).
+        "device_cutoffs": [],
     },
-    "deployment": {"enabled": False, "reference_model": "", "command": []},
+    "deployment": {"enabled": False, "reference_model": "", "command": [], "compare_only": False},
     "export": {
         "author": "",
         "website": "",
@@ -240,8 +244,22 @@ class Project:
             raise ProjectError("evaluation.min_probability_cutoff must be 0..1")
         if not 1 <= int(config["evaluation"]["sliding_window_size"]) <= 20:
             raise ProjectError("evaluation.sliding_window_size must be 1..20")
+        codes = config["evaluation"]["device_cutoffs"]
+        if (
+            not isinstance(codes, list)
+            or any(type(code) is not int or not 1 <= code <= 254 for code in codes)
+            or len(codes) != len(set(codes))
+        ):
+            raise ProjectError("evaluation.device_cutoffs must be distinct integer codes in 1..254")
+        excluded = config["collector"].get("excluded_sha256", [])
+        if not isinstance(excluded, list) or any(
+            not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value) for value in excluded
+        ):
+            raise ProjectError("collector.excluded_sha256 must be a list of lowercase SHA-256 digests")
         if int(config["training"]["steps"]) < 1:
             raise ProjectError("training.steps must be positive")
+        if type(config["training"]["satellite_negative_tail"]) is not bool:
+            raise ProjectError("training.satellite_negative_tail must be a boolean")
         seed = config["training"].get("seed")
         if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
             raise ProjectError("training.seed must be null or an integer in 0..4294967295")
@@ -299,11 +317,15 @@ class Project:
             raise ProjectError("LR-Absenkungsgrenze und minimale Lernrate müssen mindestens null sein")
 
         deployment = config["deployment"]
+        if type(deployment.get("compare_only", False)) is not bool:
+            raise ProjectError("deployment.compare_only must be a boolean")
         if deployment["enabled"]:
             if not deployment["reference_model"]:
                 raise ProjectError("deployment.reference_model is required")
             command = deployment["command"]
-            if not isinstance(command, list) or not command or not all(isinstance(p, str) for p in command):
+            if not deployment.get("compare_only") and (
+                not isinstance(command, list) or not command or not all(isinstance(p, str) for p in command)
+            ):
                 raise ProjectError("deployment.command must be a nonempty list of command arguments")
 
     # -- Paths ----------------------------------------------------------------

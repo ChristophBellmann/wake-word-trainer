@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .evaluate import moving_average
+from .evaluate import moving_average, stream
 from .features import write_mmap
 from .project import Project
 
@@ -52,12 +52,13 @@ def mine(project: Project, model_path: Path, downloads: Path, round_number: int,
     threshold = float(settings["mining_threshold"])
     window = int(project.config["evaluation"]["sliding_window_size"])
     model = Model(str(model_path))
+    device = bool(project.config["evaluation"].get("device_cutoffs"))
     checked = 0
     found: list[np.ndarray] = []
     for spectrogram in _sample(sources(project, downloads), int(settings["mining_samples"])):
         checked += 1
         averaged = moving_average(
-            np.asarray(model.predict_spectrogram(spectrogram)),
+            stream(model_path, spectrogram, device=device),
             window,
             quantized=getattr(model, "is_quantized_model", False),
         )

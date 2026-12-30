@@ -213,7 +213,8 @@ def _run(
             state.update(phase="parity")
             try:
                 parity = assess(project, downloads)
-                record(project, "ready" if parity["passed"] else "blocked", reason=parity["reason"])
+                ready = "compared" if project.config["deployment"].get("compare_only") else "ready"
+                record(project, ready if parity["passed"] else "blocked", reason=parity["reason"])
                 log(f"Deployment parity: {parity['reason']}")
             except Exception as err:
                 # A comparison failure must block flashing, while preserving the trained model.

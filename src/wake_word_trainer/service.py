@@ -435,6 +435,7 @@ class Service:
                 and trained
                 and ready
                 and self.project.config["deployment"]["enabled"]
+                and not self.project.config["deployment"].get("compare_only")
             ):
                 with self.project.path("deployment.log").open("a") as log:
                     self.deployment_process = subprocess.Popen(

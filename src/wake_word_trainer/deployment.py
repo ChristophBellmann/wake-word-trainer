@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -24,6 +25,52 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def device_decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, str]:
+    """Require a clean, improved primary setting and no regressions at any override."""
+    codes = settings.get("device_cutoffs", [])
+    for row in (candidate, reference):
+        if [p["code"] for p in row.get("device_points", [])] != codes:
+            return False, "Missing or stale device measurements"
+    improved = False
+    for new, old in zip(candidate["device_points"], reference["device_points"], strict=True):
+        primary = new["code"] == codes[0]
+        if new["window"] != old["window"] or new["window"] != settings["sliding_window_size"]:
+            return False, "Different device windows"
+        hours = new["ambient_hours"]
+        if not hours > 0 or hours != old["ambient_hours"]:
+            return False, "Different ambient exposure"
+        if primary and new["ambient_events"]:
+            return False, "Ambient false activation at primary device cutoff"
+        if new["ambient_events"] > old["ambient_events"] or new["ambient_events"] > hours * float(
+            settings["max_false_accepts_per_hour"]
+        ):
+            return False, "More ambient false activations or over budget at device cutoff"
+        if primary and new["ambient_events"] < old["ambient_events"]:
+            improved = True
+        for label in ("positives", "negatives"):
+            groups, previous = new[label], old[label]
+            if not groups or groups.keys() != previous.keys():
+                return False, "Missing device recordings"
+            for device, group in groups.items():
+                before = previous[device]
+                if group["clips"] != before["clips"]:
+                    return False, "Different device recordings"
+                change = group["triggered"] - before["triggered"]
+                if label == "negatives":
+                    if primary and group["triggered"]:
+                        return False, "False activation on held-out recordings at primary device cutoff"
+                    change = -change
+                if change < 0:
+                    return False, f"Regression on {label} at device cutoff {new['code']}"
+                if primary and change > 0:
+                    improved = True
+        if primary and not sum(group["triggered"] for group in new["positives"].values()):
+            return False, "No detections at primary device cutoff"
+    if not improved:
+        return False, "No measured improvement at primary device cutoff"
+    return True, "Improved at primary device cutoff without device regressions"
+
+
 def decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, str]:
     """Require improvement at the actual deployed cutoff within the local budget."""
     if not candidate.get("positives") or candidate.get("positive_source") != "own":
@@ -32,10 +79,20 @@ def decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, st
         return False, "Different evaluation sets"
     recall, old_recall = candidate.get("recall"), reference.get("recall")
     faph = candidate.get("false_accepts_per_hour")
-    if recall is None or not recall or old_recall is None or faph is None:
+    old_faph = reference.get("false_accepts_per_hour")
+    if (
+        not all(
+            type(value) in (float, int) and math.isfinite(value) and value >= 0
+            for value in (recall, old_recall, faph, old_faph)
+        )
+        or not 0 < recall <= 1
+        or old_recall > 1
+    ):
         return False, "Incomplete evaluation"
     if faph > float(settings["max_false_accepts_per_hour"]):
         return False, "False activation budget exceeded"
+    if faph > old_faph:
+        return False, "More ambient false activations than the deployed model"
     negatives = candidate.get("own_negatives", 0)
     triggered = candidate.get("own_negatives_triggered", 0)
     old_triggered = reference.get("own_negatives_triggered", 0)
@@ -49,6 +106,8 @@ def decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, st
     old_satellite = reference.get("satellite_negatives_triggered")
     if satellite is not None and old_satellite is not None and satellite > old_satellite:
         return False, "More satellite false activations than the deployed model"
+    if settings.get("device_cutoffs"):
+        return device_decision(candidate, reference, settings)
     if recall <= old_recall and triggered >= old_triggered:
         return False, "No measured improvement"
     return True, "Improved against the deployed model within the false activation budget"
@@ -69,9 +128,13 @@ def assess(project: Project, downloads: Path) -> dict:
         rows = compare(project, [candidate, reference], downloads)
         new = rows[0].get("own_cutoff", rows[0]["budget"])
         old = rows[1].get("own_cutoff", rows[1]["budget"])
-        passed, reason = decision(new, old, project.config["evaluation"])
+        if project.config["evaluation"].get("device_cutoffs") and any("own_cutoff" not in row for row in rows):
+            passed, reason = False, "Missing manifest cutoff or window"
+        else:
+            passed, reason = decision(new, old, project.config["evaluation"])
         result = {"passed": passed, "reason": reason, "candidate": new, "reference": old}
     result.update(
+        compare_only=config.get("compare_only", False),
         candidate_sha256=candidate_hash,
         reference_sha256=reference_hash,
         candidate_manifest_sha256=digest(candidate.with_suffix(".json")),
@@ -103,16 +166,27 @@ def deploy(project: Project) -> bool:
 
 def _deploy(project: Project) -> bool:
     config = project.config["deployment"]
+    if config.get("compare_only"):
+        record(project, "blocked", reason="Comparison only, rollout disabled")
+        return False
     parity = json.loads(project.path("parity.json").read_text())
     candidate = project.export_dir / f"{project.slug}.tflite"
     reference = project.resolve(config["reference_model"])
     if (
         not parity.get("passed")
+        or parity.get("compare_only")
         or parity.get("candidate_sha256") != digest(candidate)
         or parity.get("candidate_manifest_sha256") != digest(candidate.with_suffix(".json"))
     ):
         record(project, "blocked", reason="No passed comparison for the exported model")
         return False
+    settings = project.config["evaluation"]
+    if settings.get("device_cutoffs") or parity.get("candidate", {}).get("device_points"):
+        if not decision(parity.get("candidate", {}), parity.get("reference", {}), settings)[0] or not settings.get(
+            "device_cutoffs"
+        ):
+            record(project, "blocked", reason="Device comparison missing, failed or settings changed")
+            return False
     if parity.get("reference_sha256") != digest(reference) or parity.get("reference_manifest_sha256") != digest(
         reference.with_suffix(".json")
     ):

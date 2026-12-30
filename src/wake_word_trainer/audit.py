@@ -104,10 +104,12 @@ class Recognizer:
 
 
 class Scorer:
-    def __init__(self, path: Path, window: int):
+    def __init__(self, path: Path, window: int, code: int | None = None):
         from microwakeword.inference import Model
 
-        self.model = Model(str(path))
+        self.path = path
+        self.device = code is not None
+        self.quantized = getattr(Model(str(path)), "is_quantized_model", False)
         self.window = window
         manifest = path.with_suffix(".json")
         if not manifest.is_file():
@@ -116,21 +118,22 @@ class Scorer:
         self.metadata = {
             "model": str(path.resolve()),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "cutoff": float(config["probability_cutoff"]),
+            "cutoff": float(config["probability_cutoff"]) if code is None else code / 255,
+            "input_conversion": "esphome_int8" if self.device else "model",
             "window": window,
         }
 
     def __call__(self, samples: np.ndarray) -> dict:
         from microwakeword.audio.audio_utils import generate_features_for_clip
 
-        from .evaluate import moving_average
+        from .evaluate import moving_average, stream
         from .features import STEP_MS
 
         padded = np.concatenate([np.zeros(audio.RATE, np.float32), samples, np.zeros(audio.RATE // 2, np.float32)])
         scores = moving_average(
-            self.model.predict_spectrogram(generate_features_for_clip(padded, STEP_MS)),
+            stream(self.path, generate_features_for_clip(padded, STEP_MS), device=self.device),
             self.window,
-            quantized=getattr(self.model, "is_quantized_model", False),
+            quantized=self.quantized,
         )
         return {**self.metadata, "peak": float(scores.max()) if len(scores) else 0.0}
 
@@ -205,7 +208,9 @@ def _run(
         raise ProjectError("Keine Aufnahmen für die Datenprüfung vorhanden")
     output.mkdir(parents=True, exist_ok=True)
     phrases = list(dict.fromkeys([project.config["wake_word"], *project.config["tts"]["phrases"], *(phrases or [])]))
-    scorers = [Scorer(path, int(project.config["evaluation"]["sliding_window_size"])) for path in models or []]
+    settings = project.config["evaluation"]
+    codes = settings.get("device_cutoffs", [])
+    scorers = [Scorer(path, int(settings["sliding_window_size"]), *codes[:1]) for path in models or []]
     if teachers:
         from .teacher import Teacher
 
