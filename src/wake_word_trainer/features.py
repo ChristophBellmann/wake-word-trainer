@@ -326,4 +326,9 @@ def build(project: Project, downloads: Path, log: Log = print) -> dict[str, int]
         make("tts", "validation", validation, 1, 10)
         make("tts", "testing", test, 1, 1)
     make("tts_negative", "training", tts_neg, 1, 1)
+    if project.config["training"]["distillation"]["teachers"]:
+        from .distillation import prepare
+
+        log("Preparing paired Teacher and Student features")
+        counts["distillation/training"] = prepare(project, downloads)
     return counts

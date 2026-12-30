@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+from . import distillation
 from .downloads import LEGACY_BACKGROUND_SETS
 from .features import STEP_MS
 from .gpu import environment
@@ -80,7 +81,7 @@ def feature_sets(project: Project, downloads: Path) -> list[dict]:
         ),
         ("speech_extra", False, "random"),
         ("background_negative", False, "random"),
-        ("mined", False, "random"),
+        ("mined", False, "truncate_start" if project.config["training"].get("trigger_mining") else "random"),
         ("tts_negative", False, "random"),
     ):
         if (project.features / name).is_dir():
@@ -149,12 +150,25 @@ def data_summary(project: Project, downloads: Path) -> dict:
         "roles": check["roles"],
         "recordings": dict(sorted(recordings.items())),
         "sampling_shares": shares,
+        **distillation.settings(project),
+        **_mining_summary(project),
     }
+
+
+def _mining_summary(project: Project) -> dict:
+    if not project.config["training"]["trigger_mining"]:
+        return {}
+    reports = []
+    for path in sorted(project.path("trigger-mining").glob("round*.json")):
+        report = json.loads(path.read_text())
+        reports.append({key: value for key, value in report.items() if key != "hits"})
+    return {"trigger_mining": reports}
 
 
 def config(project: Project, downloads: Path) -> dict:
     settings = project.config["training"]
     return {
+        **distillation.settings(project),
         **{
             key: settings[key]
             for key in (
@@ -251,11 +265,12 @@ def train(
         ]
         roots += [downloads / "negative_datasets" / name for name in project.config["negatives"]["feature_sets"]]
         check_features(roots)
+    parameters = config(project, downloads)
     if not resume:
         # microWakeWord creates the folder itself and refuses an existing one unless it resumes.
         shutil.rmtree(project.model_dir, ignore_errors=True)
     config_path = project.path("training_parameters.yaml")
-    config_path.write_text(yaml.safe_dump(config(project, downloads), sort_keys=False), encoding="utf-8")
+    config_path.write_text(yaml.safe_dump(parameters, sort_keys=False), encoding="utf-8")
     command = [
         sys.executable,
         "-X",
@@ -297,6 +312,9 @@ def train(
         command[5:5] = ["--seed", str(seed)]
     command = [*executor, *command]
     model = project.model_dir / TFLITE
+    performance = project.model_dir / "performance.json"
+    if "distillation" in parameters:
+        performance.unlink(missing_ok=True)
     model.unlink(missing_ok=True)  # never mistake the previous round's model for this one
     if runner is not None:
         returncode = runner(command, check=False).returncode
@@ -306,4 +324,8 @@ def train(
         if returncode < 0:
             raise ProjectError(f"Training crashed ({signal.Signals(-returncode).name}); see training.log")
         raise ProjectError(f"Training failed (exit {returncode}); see training.log")
+    if "distillation" in parameters:
+        stats = json.loads(performance.read_text()) if performance.is_file() else {}
+        if stats.get("input", {}).get("distillation") != parameters["distillation"]:
+            raise ProjectError("Training worker did not confirm the requested distillation inputs")
     return model

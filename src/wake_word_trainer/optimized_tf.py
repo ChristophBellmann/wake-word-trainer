@@ -1,7 +1,6 @@
 """Graph-Schritte mit gleichem Keras-Loss und vorbereiteter Eingabezuführung.
 
-Übernimmt die Lab-Prinzipien (tf.function, TFRecord/Prefetch, Validierungs-Cache)
-ohne Soft-Label-Loss oder die spätere Lab-Loss-Normalisierung zu aktivieren.
+Optionale Teacher-Ziele werden ausschließlich im Training zugemischt.
 Modellbau, Validierungsmetriken und int8-Export bleiben beim gepinnten Backend.
 """
 
@@ -102,6 +101,10 @@ def train(model, config, processor, backend):
     checkpoint = tf.train.Checkpoint(optimizer=model.optimizer, model=model)
     checkpoint.restore(tf.train.latest_checkpoint(str(root / "restore")))
     iterator, input_stats = batches(processor, config)
+    if config.get("distillation"):
+        from .distillation import paired_batches
+
+        iterator = paired_batches(iterator, config, input_stats)
     validation = StreamingValidation(config, processor, model)
     controller = Controller(
         early_patience=int(config.get("early_stopping_patience", 0)),

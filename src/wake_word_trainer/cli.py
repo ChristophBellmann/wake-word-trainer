@@ -242,6 +242,8 @@ def cmd_teacher(args: argparse.Namespace) -> None:
             extra_eval_positive=[project.resolve(path) for path in args.eval_positive_folder],
             extra_positive_weight=args.positive_weight,
             target_phrases=args.target_phrase,
+            strict_wake_word=args.strict_wake_word,
+            downloads=_downloads(project, args),
         )
         print(f"Teacher gespeichert: {checkpoint}")
     else:
@@ -280,9 +282,15 @@ def cmd_features(args: argparse.Namespace) -> None:
 
 
 def cmd_train(args: argparse.Namespace) -> None:
+    from . import mining
     from .training import train
 
     project = Project.load(args.project)
+    if mining.needs_reset(project):
+        reference = mining.reference_model(project) if project.config["training"]["trigger_mining"] else None
+        mining.reset(project)
+        if reference:
+            mining.mine_triggers(project, reference, 1)
     model = train(project, _downloads(project, args), resume=not args.restart)
     print(f"Model: {model}")
 
@@ -537,6 +545,11 @@ def parser() -> argparse.ArgumentParser:
     teacher_import.add_argument("--config", required=True, help="ursprüngliche Teacher-YAML mit Feature-Parametern")
     teacher_import.add_argument("--output", default="teacher/model.pt")
     teacher_train = teacher_sub.add_parser("train")
+    teacher_train.add_argument(
+        "--strict-wake-word",
+        action="store_true",
+        help="Neuer Kandidat nur für das Projektwort, ohne Modellauswahl anhand der Prüfaufnahmen",
+    )
     teacher_train.add_argument("--epochs", type=int, default=30)
     teacher_train.add_argument("--learning-rate", type=float, default=0.001)
     teacher_train.add_argument(

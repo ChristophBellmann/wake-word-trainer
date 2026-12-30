@@ -1,7 +1,8 @@
 """The whole run: fetch, generate, features, training rounds with mining, evaluation, export.
 
-Round 1 trains from scratch. Each further round first mines what the model
-wrongly reacts to, then continues training with it. Every round is evaluated
+Round 1 can mine satellite negatives using the reference model. Each further
+round first mines what the best model wrongly reacts to, then continues
+training with it. Every round is evaluated
 on the same held-out data; the best round (highest recall within the false
 activation budget, then fewest false activations) is exported.
 """
@@ -130,6 +131,9 @@ def _run(
         record(project, "pending", reason="Waiting for training and comparison")
         project.path("parity.json").unlink(missing_ok=True)
     try:
+        trigger = settings.get("trigger_mining", False)
+        if trigger and not prepare_only:
+            reference = mining.reference_model(project)
         if project.config["collector"]["url"] or any(
             project.config["recordings"][key] for key in ("folders", "hard_folders", "negative_folders")
         ):
@@ -148,8 +152,10 @@ def _run(
 
         rounds_dir = project.model_dir.parent / "rounds"
         accepted_checkpoint = project.path("checkpoints", "accepted")
-        if not resume:
+        # A resumed checkpoint can outlive the original training/holdout split.
+        if not resume or mining.needs_reset(project):
             mining.reset(project)
+        if not resume:
             shutil.rmtree(rounds_dir, ignore_errors=True)
             shutil.rmtree(accepted_checkpoint, ignore_errors=True)
         rounds_dir.mkdir(parents=True, exist_ok=True)
@@ -158,9 +164,13 @@ def _run(
         training_data: dict[int, dict] = {}
         for number in range(1, total + 1):
             state.update(round_current=number, step_current=0)
-            if number > 1:
+            if number > 1 or trigger:
                 state.update(phase="mine")
-                mining.mine(project, rounds_dir / f"round{best_round:02d}.tflite", downloads, number, log)
+                source = rounds_dir / f"round{best_round:02d}.tflite" if number > 1 else reference
+                if trigger:
+                    mining.mine_triggers(project, source, number, log)
+                if number > 1:
+                    mining.mine(project, source, downloads, number, log)
             state.update(phase="train")
             training_data[number] = data_summary(project, downloads)
             log(f"Training data: {json.dumps(training_data[number].get('sampling_shares'))}")

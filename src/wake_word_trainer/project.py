@@ -109,6 +109,10 @@ DEFAULTS: dict[str, Any] = {
         "own_repeat": 8,
         # Trigger recordings end shortly after the activation on some satellites.
         "satellite_negative_tail": False,
+        # Additional training examples from confirmed satellite false activations.
+        "trigger_mining": False,
+        # Pinned strict Teacher checkpoints. Empty disables the paired training stream.
+        "distillation": {"teachers": [], "weight": 0.2, "batch_fraction": 0.125},
         # Sampling weights in the training batches.
         "weights": {
             "own": 3.0,
@@ -260,6 +264,47 @@ class Project:
             raise ProjectError("training.steps must be positive")
         if type(config["training"]["satellite_negative_tail"]) is not bool:
             raise ProjectError("training.satellite_negative_tail must be a boolean")
+        mining = config["training"]["trigger_mining"]
+        if type(mining) is not bool or (mining and not config["deployment"]["reference_model"]):
+            raise ProjectError("training.trigger_mining must be boolean and requires deployment.reference_model")
+        if mining and (
+            not 0 < float(config["training"]["mining_threshold"]) < 1 or int(config["training"]["mining_samples"]) < 1
+        ):
+            raise ProjectError("trigger_mining requires a cutoff in (0,1) and a positive sample limit")
+        distillation = config["training"]["distillation"]
+        if not isinstance(distillation, dict) or set(distillation) != {"teachers", "weight", "batch_fraction"}:
+            raise ProjectError("Invalid training.distillation configuration")
+        teachers = distillation["teachers"]
+        if (
+            not isinstance(teachers, list)
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"model", "sha256"}
+                or not isinstance(item["model"], str)
+                or not item["model"].strip()
+                or not isinstance(item["sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
+                for item in teachers
+            )
+            or len({item["sha256"] for item in teachers}) != len(teachers)
+        ):
+            raise ProjectError("training.distillation.teachers requires unique pinned Teacher checkpoints")
+        for key in ("weight", "batch_fraction"):
+            value = distillation[key]
+            if type(value) not in (int, float) or not 0 <= value < 0.5 or (key == "batch_fraction" and not value):
+                raise ProjectError(f"Invalid training.distillation.{key}")
+        if teachers and (
+            config["training"]["engine"] != "optimized"
+            or config["training"]["clip_duration_ms"] != 1500
+            or not 1 <= int(config["training"]["batch_size"]) * distillation["batch_fraction"]
+        ):
+            raise ProjectError("Distillation requires optimized training, 1500 ms and at least one paired example")
+        if teachers:
+            from .consensus import _strict_tokens
+
+            target = _strict_tokens(config["wake_word"])
+            if not target or any(_strict_tokens(phrase) != target for phrase in config["tts"]["phrases"]):
+                raise ProjectError("Distillation requires only the canonical wake word as a positive TTS phrase")
         seed = config["training"].get("seed")
         if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
             raise ProjectError("training.seed must be null or an integer in 0..4294967295")
