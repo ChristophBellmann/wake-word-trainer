@@ -459,3 +459,165 @@ def test_positive_rule_needs_exactly_one_timed_phrase_to_cut():
     row = spoken_wake_word()
     row.pop("duration_seconds")
     assert decide(row, ["hey nova"], POSITIVE_POLICY)["eligible"] is False
+
+
+STRICT = {**POSITIVE_POLICY, "strict_wake_word": True}
+
+
+def strict_trigger():
+    row = spoken_wake_word()
+    row["words"][1]["probability"] = 0.85
+    row["verification"]["words"] = deepcopy(row["words"])
+    return row
+
+
+def strict_known_negative():
+    row = observation()
+    row["duration_seconds"] = 2.0
+    for obs in (row, row["verification"]):
+        obs["words"][0].update(start=0.1, end=0.5)
+        obs["words"][1].update(start=0.5, end=1.5)
+    return row
+
+
+def test_strict_wake_word_requires_complete_unique_teacher_configuration(tmp_path):
+    import yaml
+
+    path = tmp_path / "policy.yaml"
+    path.write_text(yaml.safe_dump(STRICT))
+    assert load_policy(path)["strict_wake_word"] is True
+    for settings in (
+        {"strict_wake_word": "yes"},
+        {"allowed_teacher_hashes": [HASH, HASH]},
+        {"allowed_teacher_hashes": [HASH, "b" * 64]},
+    ):
+        path.write_text(yaml.safe_dump({**STRICT, **settings}))
+        with pytest.raises(ProjectError):
+            load_policy(path)
+
+
+def test_strict_requires_time_agreement_for_each_word_but_allows_a_following_command():
+    row = strict_trigger()
+    verified = row["verification"]
+    verified["words"][0].update(start=1.1, end=1.23)
+    verified["words"][1].update(start=1.3, end=1.65)
+    verified["words"].append({"word": "stop", "start": 2, "end": 2.4, "probability": 0.2})
+    verified["transcript"] = "Hey, Nova! Stop."
+    decision = decide(row, ["Hey Nova"], STRICT)
+    assert decision["decision"] == "accept"
+    assert decision["window"] == {"start_ms": 800, "end_ms": 1800}
+    # First words only touch. The phrase intervals and their padding still overlap.
+    verified["words"][0].update(start=1.2, end=1.28)
+    assert decide(row, ["hey nova"], STRICT) == {"eligible": False, "reason": "wake_word_position_unclear"}
+
+
+@pytest.mark.parametrize("side", ["primary", "verification"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda obs: obs.pop("words"),
+        lambda obs: obs["words"][0].pop("probability"),
+        lambda obs: obs["words"][0].update(probability=True),
+        lambda obs: obs["words"][0].update(probability="0.9"),
+        lambda obs: obs["words"][0].update(probability=float("nan")),
+        lambda obs: obs["words"][0].update(probability=1.01),
+        lambda obs: obs["words"][1].update(probability=0.81),  # average would pass
+        lambda obs: obs["words"][1].update(start=1.1),
+        lambda obs: obs["words"][0].update(start=-0.1),
+        lambda obs: obs["words"][0].pop("end"),
+        lambda obs: obs["words"][1].update(end=float("inf")),
+        lambda obs: obs["words"][1].update(end=3.1),
+        lambda obs: obs["words"][0].update(word="Hi"),
+        lambda obs: obs.update(words=[dict(obs["words"][0], word="Hey Nova", end=1.6)]),
+        lambda obs: obs.update(transcript="heynova", words=[dict(obs["words"][0], word="heynova", end=1.6)]),
+        lambda obs: obs.update(
+            transcript="Hey Nova, hey nova",
+            words=obs["words"]
+            + [dict(w, start=w["start"] + 1, end=w["end"] + 1, probability=0.1) for w in obs["words"]],
+        ),
+    ],
+)
+def test_strict_rejects_missing_ambiguous_or_invalid_target_word_evidence(side, change):
+    row = strict_trigger()
+    change(row if side == "primary" else row["verification"])
+    assert decide(row, ["Hey Nova"], STRICT)["eligible"] is False
+
+
+def test_strict_tts_variant_cannot_prove_a_positive_and_still_vetoes_a_negative():
+    phrases = ["Hey Nova", "Hi Nova"]
+    policy = deepcopy(STRICT)
+    policy["teacher_calibrations"][HASH]["target_phrases"] = phrases
+    row = strict_trigger()
+    row["teachers"][0]["target_phrases"] = phrases
+    assert decide(row, phrases, policy)["decision"] == "accept"
+    for obs in (row, row["verification"]):
+        obs["transcript"] = "Hi Nova!"
+        obs["words"][0]["word"] = "Hi"
+    assert decide(row, phrases, {**policy, "strict_wake_word": False})["decision"] == "accept"
+    assert decide(row, phrases, policy)["eligible"] is False
+    row["teachers"][0]["peak"] = 0.01
+    assert decide(row, phrases, policy)["eligible"] is False
+
+
+def test_strict_keeps_diacritics_for_positive_evidence_but_protects_variants():
+    row = strict_trigger()
+    for obs in (row, row["verification"]):
+        obs["transcript"] = "Hey Növa!"
+        obs["words"][1]["word"] = "Növa"
+    assert decide(row, ["Hey Nova"], STRICT)["eligible"] is False
+    row["teachers"][0]["peak"] = 0.02
+    assert decide(row, ["Hey Nova"], STRICT)["eligible"] is False
+
+
+@pytest.mark.parametrize("side", ["primary", "verification"])
+@pytest.mark.parametrize("variant", ["Hi Nova", "Hey Nowa", "Hey Noba", "heynova"])
+def test_strict_refuses_a_second_variant_outside_the_target(side, variant):
+    phrases = ["Hey Nova", "Hi Nova"]
+    teacher_targets = [*phrases, "Hey Noba"]
+    policy = deepcopy(STRICT)
+    policy["protected_phrases"].append("Hey")  # part of the target itself is fine
+    policy["teacher_calibrations"][HASH]["target_phrases"] = teacher_targets
+    row = strict_trigger()
+    row["teachers"][0]["target_phrases"] = teacher_targets
+    assert decide(row, phrases, policy)["decision"] == "accept"
+    policy["protected_phrases"].remove("Hey")
+    obs = row if side == "primary" else row["verification"]
+    extra = [
+        {"word": word, "start": i * 0.3, "end": i * 0.3 + 0.2, "probability": 0.9}
+        for i, word in enumerate(variant.split())
+    ]
+    obs["transcript"] = f"{variant}, {obs['transcript']}"
+    obs["words"] = extra + obs["words"]
+    assert decide(row, phrases, policy)["reason"] == "wake_word_position_unclear"
+
+
+@pytest.mark.parametrize("make_row", [strict_trigger, silent_trigger, strict_known_negative])
+def test_strict_all_rules_need_every_approved_teacher_once(make_row):
+    second = "b" * 64
+    policy = deepcopy({**STRICT, "known_negative_phrases": POLICY["known_negative_phrases"]})
+    policy["allowed_teacher_hashes"].append(second)
+    policy["teacher_calibrations"][second] = policy["teacher_calibrations"][HASH]
+    row = make_row()
+    assert decide(row, ["hey nova"], policy)["eligible"] is False
+    row["teachers"].append(deepcopy(row["teachers"][0]))
+    assert decide(row, ["hey nova"], policy)["eligible"] is False
+    row["teachers"][1]["sha256"] = second
+    assert decide(row, ["hey nova"], policy)["teacher_hashes"] == [HASH, second]
+
+
+def test_strict_protection_applies_even_to_a_listed_known_negative():
+    policy = {**POLICY, "strict_wake_word": True, "protected_phrases": ["start vacuuming"]}
+    assert decide(strict_known_negative(), ["hey nova"], policy)["reason"] == "wake_word_or_disagreement"
+
+
+def test_strict_missing_or_conflicting_stt_evidence_never_becomes_a_negative():
+    row = silent_trigger()
+    row["verification"].pop("words")
+    assert decide(row, ["hey nova"], STRICT)["eligible"] is False
+    row["verification"]["words"] = strict_trigger()["words"]
+    assert decide(row, ["hey nova"], STRICT)["eligible"] is False
+    row = strict_known_negative()
+    row["device"] = "bedroom"
+    assert decide(row, ["hey nova"], STRICT)["decision"] == "negative"
+    row["verification"]["words"][0]["probability"] = float("nan")
+    assert decide(row, ["hey nova"], STRICT)["eligible"] is False

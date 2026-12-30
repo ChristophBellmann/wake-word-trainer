@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import urllib.error
 import urllib.parse
@@ -142,25 +143,47 @@ class _CutCheck:
     would train a broken positive. The clip then stays for listening.
     """
 
-    def __init__(self, paths: list[Path], minimum: float, threads: int):
+    def __init__(self, paths: list[Path], minimum: float, threads: int, *, strict: bool = False):
         self.paths, self.minimum, self.threads, self.teachers = paths, minimum, threads, None
+        self.strict = strict
 
     def __call__(self, row: dict, decision: dict) -> dict:
+        import numpy as np
+
         from . import audio
 
-        if self.teachers is None:
-            from .teacher import Teacher
-
-            self.teachers = [Teacher(path, device="cpu", threads=self.threads) for path in self.paths]
-        window = decision["window"]
+        unclear = {"eligible": False, "reason": "wake_word_cut_unclear"}
         try:
+            if self.teachers is None:
+                from .teacher import Teacher
+
+                self.teachers = [Teacher(path, device="cpu", threads=self.threads) for path in self.paths]
+            window = decision["window"]
+            if any(type(window[key]) is not int for key in ("start_ms", "end_ms")):
+                return unclear
             samples = audio.read(Path(row["clip"]))
-            cut = samples[round(window["start_ms"] * audio.RATE / 1000) : round(window["end_ms"] * audio.RATE / 1000)]
-            peaks = [float(teacher(cut)["peak"]) for teacher in self.teachers]
+            start = round(window["start_ms"] * audio.RATE / 1000)
+            end = round(window["end_ms"] * audio.RATE / 1000)
+            if not 0 <= start < end <= len(samples):
+                return unclear
+            cut = samples[start:end]
+            if not np.isfinite(cut).all():
+                return unclear
+            results = [teacher(cut) for teacher in self.teachers]
+            if not results or any(not isinstance(result, dict) or result.get("error") for result in results):
+                return unclear
+            if self.strict and [r.get("sha256") for r in results] != decision["teacher_hashes"]:
+                return unclear
+            peaks = [result.get("peak") for result in results]
+            if any(
+                isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not 0 <= p <= 1
+                for p in peaks
+            ):
+                return unclear
         except Exception as err:
-            return {"eligible": False, "reason": "wake_word_cut_unclear", "error": f"{type(err).__name__}: {err}"}
-        if not peaks or min(peaks) < self.minimum:
-            return {"eligible": False, "reason": "wake_word_cut_unclear", "cut_peaks": peaks}
+            return {**unclear, "error": f"{type(err).__name__}: {err}"}
+        if min(peaks) < self.minimum:
+            return {**unclear, "cut_peaks": peaks}
         return {**decision, "cut_peaks": peaks}
 
 
@@ -188,6 +211,12 @@ def run(
     policy = load_policy(negative_policy) if negative_policy else None
     if policy and (not verification_model or not teachers):
         raise ProjectError("Automatische Labelfreigabe benötigt zweite STT und geprüften Teacher")
+    if (
+        policy
+        and policy["strict_wake_word"]
+        and (not stt_model.strip() or not verification_model.strip() or stt_model.strip() == verification_model.strip())
+    ):
+        raise ProjectError("Automatische Labelfreigabe benötigt zwei verschiedene STT-Modelle")
     if policy and stt_backend != "torch_whisper":
         # Known phrases keep requiring Torch STT plus faster-whisper. The
         # no-wake-word and wake-word rules accept two CPU models only when they differ.
@@ -214,7 +243,7 @@ def run(
             project.config["wake_word"],
             project.config["language"],
             tts={"phrases": project.config["tts"]["phrases"]},
-            evaluation={"sliding_window_size": project.config["evaluation"]["sliding_window_size"]},
+            evaluation=project.config["evaluation"],
         )
         summary = audit(
             shadow,
@@ -276,7 +305,9 @@ def run(
     if policy:
         result["decisions"] = []
         positives = [project.config["wake_word"], *project.config["tts"]["phrases"]]
-        cut_check = _CutCheck(teachers or [], policy["min_positive_teacher_score"], threads)
+        cut_check = _CutCheck(
+            teachers or [], policy["min_positive_teacher_score"], threads, strict=policy["strict_wake_word"]
+        )
         for row in result["clips"]:
             decision = decide(row, positives, policy)
             if decision["eligible"] and "window" in decision:

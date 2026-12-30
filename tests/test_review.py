@@ -554,6 +554,8 @@ def test_no_wake_word_policy_posts_its_own_reason_with_two_cpu_models(tmp_path, 
     [
         ({}, {"stt_model": "medium", "verification_model": "medium"}),  # one model is no cross-check
         ({}, {"stt_model": "large-v3", "verification_model": ""}),
+        ({"strict_wake_word": True}, {"stt_backend": "torch_whisper", "verification_model": "medium"}),
+        ({"strict_wake_word": True}, {"stt_model": " ", "verification_model": "medium"}),
         (
             {"no_wake_word": False, "no_wake_word_devices": [], "known_negative_phrases": ["start vacuuming"]},
             {"verification_model": "small"},
@@ -568,13 +570,29 @@ def test_cpu_only_policy_needs_the_no_wake_word_rule_and_two_different_models(tm
     assert not (tmp_path / "snapshot").exists()
 
 
-@pytest.mark.parametrize("case", ["both_hear_it", "one_hears_it", "teacher_low", "rule_off", "cut_loses_word"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "both_hear_it",
+        "one_hears_it",
+        "teacher_low",
+        "rule_off",
+        "cut_loses_word",
+        "cut_nan",
+        "strict_ok",
+        "strict_wrong_teacher",
+        "strict_missing_word_times",
+    ],
+)
 def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, server, monkeypatch, case):
     import io
     import urllib.request
 
     project, _, _ = setup_collector(tmp_path, server)
-    policy, teacher_hash = no_wake_word_policy(tmp_path, wake_word_positive=case != "rule_off")
+    strict = case.startswith("strict_")
+    policy, teacher_hash = no_wake_word_policy(
+        tmp_path, wake_word_positive=case != "rule_off", strict_wake_word=strict, min_word_probability=0.8
+    )
 
     def audit(shadow, sources, output, *args, **kwargs):
         output.mkdir()
@@ -596,6 +614,8 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
             "duration_seconds": 3.0,
             "sources": [{"label": "unlabelled", "path": str(output / "clip.wav")}],
         }
+        if case == "strict_missing_word_times":
+            row["verification"]["words"] = []
         (output / "clips.jsonl").write_text(json.dumps(row) + "\n")
         return {"unique_clips": 1, "findings": {}}
 
@@ -608,6 +628,10 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
 
         def __call__(self, samples):
             assert len(samples) == 16000  # exactly the 0.8 s to 1.8 s window
+            if strict:
+                return {"peak": cut_peak, "sha256": "b" * 64 if case == "strict_wrong_teacher" else teacher_hash}
+            if case == "cut_nan":
+                return {"peak": float("nan")}
             return {"peak": cut_peak}
 
     monkeypatch.setattr("wake_word_trainer.teacher.Teacher", FakeTeacher)
@@ -637,11 +661,60 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
         teachers=[tmp_path / "approved.pt"],
         negative_policy=policy,
     )
-    if case == "both_hear_it":
+    if case in ("both_hear_it", "strict_ok"):
         assert [(p["decision"], p["reason"]) for p in posts] == [("accept", "wake_word_teacher_stt_consensus")]
         assert posts[0]["window"] == {"start_ms": 800, "end_ms": 1800}
         assert result["decisions"] == [{"sha256": posts[0]["sha256"], "state": "applied", "category": "candidates"}]
     else:
         assert posts == [] and result["labels_changed"] == 0
-    if case == "cut_loses_word":
+    if case in ("cut_loses_word", "cut_nan", "strict_wrong_teacher"):
         assert result["clips"][0]["decision"]["reason"] == "wake_word_cut_unclear"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {},
+        {"peak": True},
+        {"peak": "0.9"},
+        {"peak": float("nan")},
+        {"peak": float("inf")},
+        {"peak": 1.5},
+        {"peak": 0.99, "error": "failed"},
+        {"peak": 0.99, "sha256": "a" * 64},  # repeated first teacher
+        {"peak": 0.99, "sha256": None},
+    ],
+)
+def test_strict_cut_requires_two_valid_results_from_the_original_two_teachers(monkeypatch, result):
+    from wake_word_trainer.review import _CutCheck
+
+    hashes = ["a" * 64, "b" * 64]
+    decision = {"eligible": True, "teacher_hashes": hashes, "window": {"start_ms": 100, "end_ms": 900}}
+    monkeypatch.setattr("wake_word_trainer.audio.read", lambda path: np.zeros(16000, dtype=np.float32))
+    check = _CutCheck([], 0.5, 1, strict=True)
+    check.teachers = [lambda cut: {"sha256": hashes[0], "peak": 0.94}, lambda cut: {"sha256": hashes[1], **result}]
+    response = check({"clip": "fake.wav"}, decision)
+    assert response == {"eligible": False, "reason": "wake_word_cut_unclear"}
+
+
+@pytest.mark.parametrize("case", ["nan_audio", "short_audio", "invalid_time", "missing_teacher", "valid"])
+def test_strict_cut_validates_audio_and_all_teacher_results(monkeypatch, case):
+    from wake_word_trainer.review import _CutCheck
+
+    hashes = ["a" * 64, "b" * 64]
+    decision = {"eligible": True, "teacher_hashes": hashes, "window": {"start_ms": 100, "end_ms": 900}}
+    audio = np.zeros(4000 if case == "short_audio" else 16000, dtype=np.float32)
+    if case == "nan_audio":
+        audio[2000] = np.nan
+    if case == "invalid_time":
+        decision["window"]["start_ms"] = True
+    monkeypatch.setattr("wake_word_trainer.audio.read", lambda path: audio)
+    check = _CutCheck([], 0.5, 1, strict=True)
+    check.teachers = [lambda cut: {"sha256": hashes[0], "peak": 0.94}]
+    if case != "missing_teacher":
+        check.teachers.append(lambda cut: {"sha256": hashes[1], "peak": 0.5})
+    response = check({"clip": "fake.wav"}, decision)
+    if case == "valid":
+        assert response == {**decision, "cut_peaks": [0.94, 0.5]}
+    else:
+        assert response == {"eligible": False, "reason": "wake_word_cut_unclear"}
