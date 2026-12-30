@@ -662,6 +662,7 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
         negative_policy=policy,
     )
     if case in ("both_hear_it", "strict_ok"):
+        assert result["findings"] == {"wake_word_candidate": 1}
         assert [(p["decision"], p["reason"]) for p in posts] == [("accept", "wake_word_teacher_stt_consensus")]
         assert posts[0]["window"] == {"start_ms": 800, "end_ms": 1800}
         assert result["decisions"] == [{"sha256": posts[0]["sha256"], "state": "applied", "category": "candidates"}]
@@ -669,6 +670,8 @@ def test_wake_word_positive_posts_an_accept_only_with_full_consensus(tmp_path, s
         assert posts == [] and result["labels_changed"] == 0
     if case in ("cut_loses_word", "cut_nan", "strict_wrong_teacher"):
         assert result["clips"][0]["decision"]["reason"] == "wake_word_cut_unclear"
+        assert result["clips"][0]["findings"] == ["unclear_audio"]
+        assert result["findings"] == {"unclear_audio": 1}
 
 
 @pytest.mark.parametrize(

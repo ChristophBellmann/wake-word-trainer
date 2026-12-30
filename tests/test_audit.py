@@ -54,6 +54,7 @@ def test_negative_with_wake_word_and_model_disagreement_stays_review_only():
     result = audit.findings({"negative"}, [{"phrase": "hey nova"}], [{"word": "Hey"}], [{"peak": 0.99, "cutoff": 0.9}])
     assert result == ["negative_with_stt_match", "hard_negative"]
     assert audit.findings({"unlabelled"}, [], [{"word": "Hallo"}], []) == ["negative_candidate"]
+    assert audit.findings({"unlabelled"}, [], [{"word": "Hallo"}], [], multi_model=True) == ["unclear_audio"]
     assert audit.findings({"unlabelled"}, [], [], []) == ["unclear_audio"]
 
 

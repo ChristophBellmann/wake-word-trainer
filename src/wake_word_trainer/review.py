@@ -9,6 +9,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -313,6 +314,14 @@ def run(
             if decision["eligible"] and "window" in decision:
                 decision = cut_check(row, decision)
             row["decision"] = decision
+            # The Collector card displays findings, not the policy's decision.
+            # Never offer the first recognizer's guess after a veto or a failed cut.
+            if row.get("error"):
+                row["findings"] = ["processing_error"]
+            elif not decision["eligible"]:
+                row["findings"] = ["unclear_audio"]
+            else:
+                row["findings"] = ["wake_word_candidate" if decision["decision"] == "accept" else "negative_candidate"]
             if decision["eligible"]:
                 prefix = f"/api/wake_word_collector/export/{urllib.parse.quote(project.slug)}/review"
                 url = project.config["collector"]["url"].rstrip("/") + prefix
@@ -347,6 +356,7 @@ def run(
                 except (urllib.error.URLError, ProjectError, json.JSONDecodeError, UnicodeError, TimeoutError) as err:
                     row["application"] = {"state": "failed", "error": str(err)}
                 result["decisions"].append({"sha256": row["sha256"], **row["application"]})
+        result["findings"] = dict(Counter(key for row in result["clips"] for key in row["findings"]))
         result["labels_changed"] = sum(d["state"] == "applied" for d in result["decisions"])
         result["application_errors"] = sum(d["state"] == "failed" for d in result["decisions"])
     result.update(created_at=datetime.now(timezone.utc).isoformat(), run_id=output.name)

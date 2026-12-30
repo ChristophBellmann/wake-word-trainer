@@ -37,7 +37,9 @@ def inventory(project: Project, extra: list[tuple[str, Path]]) -> list[dict]:
     return list(items.values())
 
 
-def findings(labels: set[str], matches: list[dict], words: list[dict], scores: list[dict]) -> list[str]:
+def findings(
+    labels: set[str], matches: list[dict], words: list[dict], scores: list[dict], *, multi_model: bool = False
+) -> list[str]:
     result = []
     if {"positive", "negative"} <= labels:
         result.append("conflicting_labels")
@@ -46,7 +48,10 @@ def findings(labels: set[str], matches: list[dict], words: list[dict], scores: l
     if "negative" in labels and matches:
         result.append("negative_with_stt_match")
     if "unlabelled" in labels:
-        result.append("wake_word_candidate" if matches else "negative_candidate" if words else "unclear_audio")
+        # A missed transcript is not a negative vote from the other models.
+        # Only the review policy can reconcile the complete evidence.
+        negative_hint = "negative_candidate" if words and not multi_model else "unclear_audio"
+        result.append("wake_word_candidate" if matches else negative_hint)
     if "negative" in labels and any(s["peak"] > s["cutoff"] for s in scores):
         result.append("hard_negative")
     if "positive" in labels and any(s["peak"] <= s["cutoff"] for s in scores):
@@ -294,6 +299,7 @@ def _run(
                     row["matches"],
                     row["words"],
                     row["scores"],
+                    multi_model=bool(teacher_scorers or verification_model),
                 )
             )
             row["prospective_split"] = split_for(item["sha256"], float(project.config["recordings"]["eval_share"]))
