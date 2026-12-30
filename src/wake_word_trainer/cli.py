@@ -79,7 +79,13 @@ def cmd_experiment(args: argparse.Namespace) -> None:
     project = Project.load(args.project)
     output = project.resolve(args.output)
     if args.experiment_command == "prepare":
-        projects = prepare(project, output, args.seed, args.model_profile)
+        projects = prepare(
+            project,
+            output,
+            args.seed,
+            args.model_profile,
+            downloads=_downloads(project, args) if args.downloads else None,
+        )
         print(f"{len(projects)} unabhängige Läufe vorbereitet: {output}")
     else:
         print(f"{len(run(output, _downloads(project, args)))} Läufe bewertet: {output / 'results.json'}")

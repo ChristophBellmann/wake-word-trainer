@@ -55,26 +55,48 @@ def _worker_features(job: tuple[str, int, int]) -> list[np.ndarray]:
     path, slide, seed = job
     if _WORKER_MARKER is not None:
         _WORKER_MARKER.write_text(json.dumps({"path": path, "seed": seed, "state": "processing"}))
-    random.seed(seed)
-    np.random.seed(seed)
-    result = list(spectrograms([Path(path)], _WORKER_AUGMENT, 1, slide))
+    result = list(spectrograms([Path(path)], _WORKER_AUGMENT, 1, slide, seed=seed))
     if _WORKER_MARKER is not None:
         _WORKER_MARKER.unlink(missing_ok=True)
     return result
 
 
+def _clip_digest(path: Path, hashes: dict[str, str] | None) -> str:
+    """Reuse preflight digests and remember missing ones for this build only."""
+    key = str(path)
+    if hashes is not None and (cached := hashes.get(key)):
+        return cached
+    from .datasets import digest
+
+    value = digest(path)
+    if hashes is not None:
+        hashes[key] = value
+    return value
+
+
 def parallel_spectrograms(
-    project: Project, downloads: Path, clips: list[Path], repeat: int, slide: int, augment_kind: bool | None
+    project: Project,
+    downloads: Path,
+    clips: list[Path],
+    repeat: int,
+    slide: int,
+    augment_kind: bool | None,
+    *,
+    hashes: dict[str, str] | None = None,
 ) -> Iterator[np.ndarray]:
-    """Geordnete, begrenzte CPU-Arbeit; unabhängig von Worker-Anzahl deterministisch."""
+    """Ordered, bounded work with seeds independent of worker count and source location."""
     workers = int(project.config["training"]["feature_workers"])
     seed = project.config["training"].get("seed")
     seed = 1337 if seed is None else int(seed)
-    jobs = (
-        (str(path), slide, int.from_bytes(hashlib.sha256(f"{seed}:{iteration}:{path}".encode()).digest()[:4], "big"))
-        for iteration in range(repeat)
-        for path in clips
-    )
+    if hashes is None and repeat > 1:
+        hashes = {}
+
+    def jobs():
+        for iteration in range(repeat):
+            for path in clips:
+                identity = _clip_digest(path, hashes)
+                key = f"{seed}:{iteration}:{identity}".encode()
+                yield str(path), slide, int.from_bytes(hashlib.sha256(key).digest()[:4], "big")
 
     def create_pool():
         return ProcessPoolExecutor(
@@ -118,7 +140,7 @@ def parallel_spectrograms(
                 return result
 
     try:
-        for job in jobs:
+        for job in jobs():
             pending.append((job, submit(job)))
             if len(pending) >= workers * 2:
                 yield from consume()
@@ -161,11 +183,18 @@ def augmenter(project: Project, downloads: Path, truncate_randomly: bool = False
     )
 
 
-def spectrograms(clips: Iterable[Path], augment, repeat: int, slide_frames: int) -> Iterator[np.ndarray]:
+def spectrograms(
+    clips: Iterable[Path], augment, repeat: int, slide_frames: int, *, seed: int | None = None
+) -> Iterator[np.ndarray]:
     """Every clip `repeat` times, augmented differently each time. slide_frames > 1
     yields shifted copies, which mimics the streaming model in training."""
     from microwakeword.audio.audio_utils import generate_features_for_clip
 
+    # Importing the frontend loads TensorFlow and consumes random numbers
+    # once in each fresh worker. Seed only after that import.
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
     clips = list(clips)
     for _ in range(repeat):
         for path in clips:
@@ -205,11 +234,9 @@ def _holdout(
     clips: list[Path], share: float = 0.1, hashes: dict | None = None
 ) -> tuple[list[Path], list[Path], list[Path]]:
     """Deterministic train/validation/test split for synthetic-only projects."""
-    from .datasets import digest
-
     unique = {}
     for path in clips:
-        sha = (hashes or {}).get(str(path)) or digest(path)
+        sha = _clip_digest(path, hashes)
         unique.setdefault(sha, path)
     clips = [unique[sha] for sha in sorted(unique)]
     random.Random(1337).shuffle(clips)
@@ -228,7 +255,8 @@ def speech_clips(project: Project, downloads: Path) -> list[Path]:
     for folder in folders:
         if not folder.is_dir():
             raise ProjectError(f"Speech folder missing: {folder} (download --speech for presets)")
-    clips = audio.wavs(*folders)
+    # Keep configured source order when the same folders move between hosts.
+    clips = [path for folder in folders for path in audio.wavs(folder)]
     limit = int(settings["speech_clips"])
     if len(clips) > limit > 0:
         clips = [clips[int(index * len(clips) / limit)] for index in range(limit)]
@@ -280,7 +308,9 @@ def build(project: Project, downloads: Path, log: Log = print) -> dict[str, int]
             and not project.config["augmentation"]["augment_negatives"]
         )
         generator = (
-            parallel_spectrograms(project, downloads, clips, times, slide, random_window if use_augment else None)
+            parallel_spectrograms(
+                project, downloads, clips, times, slide, random_window if use_augment else None, hashes=hashes
+            )
             if project.config["training"]["feature_workers"] > 1
             else spectrograms(clips, augments[random_window] if use_augment else None, times, slide)
         )
