@@ -37,6 +37,12 @@ def run_worker(source, manifest=None, env=None, cwd=None):
     return subprocess.run([*command, "fixture-argument"], env=env, cwd=cwd, text=True, capture_output=True, timeout=15)
 
 
+def test_isolated_worker_enables_native_crash_diagnostics(source):
+    (source / "__main__.py").write_text("import faulthandler\nassert faulthandler.is_enabled()\n")
+    result = run_worker(source)
+    assert result.returncode == 0, result.stderr
+
+
 def test_legitimate_worker_uses_controller_source_with_poisoned_loader(source, tmp_path):
     foreign = tmp_path / "foreign"
     package = foreign / "wake_word_trainer"

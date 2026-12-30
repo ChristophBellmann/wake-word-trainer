@@ -1,5 +1,6 @@
 """Intentional stop and early worker failure must keep distinct outcomes."""
 
+import signal
 import threading
 
 from wake_word_trainer.project import Project
@@ -80,3 +81,15 @@ def test_unexpected_early_exit_remains_failed(tmp_path, monkeypatch):
     service.process.finished.set()
     service._finished(service.process)
     assert read(project)["state"] == "failed"
+
+
+def test_native_failure_during_preparation_is_persisted(tmp_path, monkeypatch):
+    service, project = controller(tmp_path, monkeypatch)
+    State(project).update(state="running", phase="features", best_model_available=True)
+    service.process.returncode = -signal.SIGSEGV
+    service.process.finished.set()
+    service._finished(service.process)
+    state = read(project)
+    assert state["state"] == "failed" and state["phase"] == "features"
+    assert state["exit_code"] == -signal.SIGSEGV and not state["best_model_available"]
+    assert "service.log" in state["last_error"] and state["ended_at"]

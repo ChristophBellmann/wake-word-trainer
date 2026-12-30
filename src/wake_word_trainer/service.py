@@ -82,6 +82,7 @@ def _source_manifest(root: Path) -> dict[str, str]:
 # Runs under -I -S: bind source before site hooks, trainer or frameworks load.
 # The loader compiles verified bytes, never an old timestamp-valid .pyc file.
 _WORKER_BOOTSTRAP = r"""
+import faulthandler
 import hashlib
 import importlib.abc
 import importlib.util
@@ -89,6 +90,10 @@ import json
 from pathlib import Path
 import runpy
 import sys
+
+# Isolated Python ignores PYTHONFAULTHANDLER. Preserve the active Python
+# stack in the private worker log on native failures during preparation.
+faulthandler.enable()
 
 def fail():
     raise SystemExit("Worker source binding missing or changed")
@@ -414,9 +419,15 @@ class Service:
         with self.lock:
             if self.process is not process:
                 return
-            if process.returncode and read(self.project).get("state") == "starting":
+            if process.returncode and read(self.project).get("state") in {"starting", "running"}:
+                code = process.returncode
+                reason = signal.strsignal(-code) if -code in signal.valid_signals() else f"exit {code}"
                 State(self.project).update(
-                    state="failed", ended_at=now(), last_error="Worker failed before initialization; see service.log"
+                    state="failed",
+                    ended_at=now(),
+                    exit_code=code,
+                    best_model_available=False,
+                    last_error=f"Worker ended unexpectedly ({reason}). See service.log",
                 )
             try:
                 self.resources.release()
