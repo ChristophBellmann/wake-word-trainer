@@ -1,13 +1,14 @@
 """Night training respects user activity, changed data and cooldowns."""
 
 import json
+import signal
 import sys
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from wake_word_trainer.project import Project
+from wake_word_trainer.project import Project, ProjectError
 from wake_word_trainer.scheduler import IdleProbeError, Scheduler, in_window
 from wake_word_trainer.state import State
 
@@ -19,14 +20,19 @@ def test_window(clock, expected):
     assert not in_window(time.fromisoformat("12:00"), "23:00", "05:00")
 
 
-def setup_scheduler(tmp_path, monkeypatch):
+def setup_scheduler(tmp_path, monkeypatch, **config):
     p = Project.create(tmp_path, "Hey Nova")
-    process = SimpleNamespace(poll=lambda: None, returncode=None)
     calls = []
-    service = SimpleNamespace(project=p, profiles={"recommended": {}}, process=process, running=lambda: False)
-    service.start = lambda profile: calls.append(("start", profile)) or (202, {})
+    service = SimpleNamespace(project=p, profiles={"recommended": {}}, process=None, running=lambda: False)
+
+    def start(profile):
+        calls.append(("start", profile))
+        service.process = SimpleNamespace(poll=lambda: None, returncode=None)
+        return 202, {}
+
+    service.start = start
     service.stop = lambda: calls.append(("stop", None))
-    scheduler = Scheduler(service, {"enabled": True, "idle_command": ["idle"], "min_new_samples": 2})
+    scheduler = Scheduler(service, {"enabled": True, "idle_command": ["idle"], "min_new_samples": 2, **config})
     scheduler.saved["baseline"] = ["old"]
     monkeypatch.setattr(scheduler, "idle", lambda: 1800)
     monkeypatch.setattr(scheduler, "samples", lambda: {"old", "new1", "new2"})
@@ -62,6 +68,107 @@ def test_success_consumes_only_start_snapshot(tmp_path, monkeypatch):
     s.tick(at)
     assert set(s.saved["baseline"]) == {"old", "new1", "new2"}
     assert "last_completed_at" in json.loads(s.path.read_text())
+
+
+@pytest.mark.parametrize("delay", [-1, True, 0.5, "one"])
+def test_invalid_failure_retry_delay(tmp_path, monkeypatch, delay):
+    with pytest.raises(ProjectError, match="failure_retry_seconds"):
+        setup_scheduler(tmp_path, monkeypatch, failure_retry_seconds=delay)
+
+
+def exit_worker(service, code, state):
+    service.process.poll = lambda: code
+    service.process.returncode = code
+    State(service.project).update(state=state)
+
+
+@pytest.mark.parametrize("code,state", [(-signal.SIGSEGV, "running"), (1, "failed")])
+def test_failure_retries_once_after_delay_then_observes_cooldown(tmp_path, monkeypatch, code, state):
+    s, service, calls = setup_scheduler(tmp_path, monkeypatch, failure_retry_seconds=120)
+    at = datetime(2026, 10, 6, 2, tzinfo=timezone.utc)
+    s.tick(at)
+    exit_worker(service, code, state)
+    detected = at + timedelta(minutes=5)
+    s.tick(detected)
+    s.tick(detected + timedelta(seconds=119))
+    assert s.status["state"] == "retry_wait" and len(calls) == 1
+    assert s.saved["baseline"] == ["old"]
+    retry = detected + timedelta(seconds=120)
+    s.tick(retry)
+    assert calls == [("start", "recommended")] * 2
+    assert json.loads(s.path.read_text())["last_attempt_at"] == retry.isoformat()
+    exit_worker(service, code, state)
+    s.tick(retry + timedelta(seconds=30))
+    s.tick(retry + timedelta(minutes=10))
+    assert s.status["state"] == "cooldown" and len(calls) == 2
+    assert s.saved["baseline"] == ["old"]
+
+
+@pytest.mark.parametrize(
+    "config,code,state",
+    [
+        ({}, -signal.SIGSEGV, "running"),
+        ({"failure_retry_seconds": 30}, 1, "stopped"),
+        ({"failure_retry_seconds": 30}, -signal.SIGINT, "running"),
+        ({"failure_retry_seconds": 30}, 130, "failed"),
+        ({"failure_retry_seconds": 30}, -signal.SIGTERM, "starting"),
+    ],
+)
+def test_no_early_retry_by_default_or_after_stop(tmp_path, monkeypatch, config, code, state):
+    s, service, calls = setup_scheduler(tmp_path, monkeypatch, **config)
+    at = datetime(2026, 10, 6, 2, tzinfo=timezone.utc)
+    s.tick(at)
+    exit_worker(service, code, state)
+    s.tick(at)
+    s.tick(at + timedelta(minutes=5))
+    assert s.status["state"] == "cooldown" and len(calls) == 1
+
+
+def test_retry_checks_idle_gpu_and_latest_samples_even_across_midnight(tmp_path, monkeypatch):
+    s, service, calls = setup_scheduler(tmp_path, monkeypatch, start="23:00", failure_retry_seconds=60)
+    at = datetime(2026, 10, 6, 23, 59, tzinfo=timezone.utc)
+    s.tick(at)
+    exit_worker(service, -signal.SIGSEGV, "running")
+    s.tick(at)
+    monkeypatch.setattr(s, "idle", lambda: 5)
+    s.tick(at + timedelta(minutes=2))
+    assert s.status["state"] == "user_active"
+    monkeypatch.setattr(s, "idle", lambda: 1800)
+    monkeypatch.setattr("wake_word_trainer.service.gpu", lambda: {"use_percent": 75})
+    s.tick(at + timedelta(minutes=30))
+    assert s.status["state"] == "gpu_busy_or_unknown"
+    monkeypatch.setattr("wake_word_trainer.service.gpu", lambda: {"use_percent": 0})
+    monkeypatch.setattr(s, "samples", lambda: {"old"})
+    s.tick(at + timedelta(minutes=31))
+    assert s.status["state"] == "waiting_for_samples" and len(calls) == 1
+    monkeypatch.setattr(s, "samples", lambda: {"old", "new2", "new3"})
+    s.tick(at + timedelta(minutes=32))
+    assert len(calls) == 2
+    exit_worker(service, 0, "completed")
+    s.tick(at + timedelta(minutes=35))
+    assert set(s.saved["baseline"]) == {"old", "new2", "new3"}
+
+
+@pytest.mark.parametrize("reason", ["manual", "window", "restart"])
+def test_pending_retry_cannot_override_cooldown_after_interruption(tmp_path, monkeypatch, reason):
+    s, service, calls = setup_scheduler(tmp_path, monkeypatch, failure_retry_seconds=120, min_interval_hours=30)
+    at = datetime(2026, 10, 6, 2, tzinfo=timezone.utc)
+    s.tick(at)
+    exit_worker(service, -signal.SIGSEGV, "running")
+    s.tick(at)
+    if reason == "window":
+        s.tick(at.replace(hour=6))
+        assert s.status["state"] == "outside_window"
+        at += timedelta(days=1)
+    else:
+        at += timedelta(minutes=3)
+        if reason == "manual":
+            service.process = SimpleNamespace(poll=lambda: 0, returncode=0)
+        else:
+            s = Scheduler(service, s.config)
+            monkeypatch.setattr(s, "idle", lambda: 1800)
+    s.tick(at)
+    assert s.status["state"] == "cooldown" and len(calls) == 1
 
 
 @pytest.mark.parametrize("reason", ["day", "active", "gpu", "unknown_gpu", "rollout", "few_samples", "manual"])

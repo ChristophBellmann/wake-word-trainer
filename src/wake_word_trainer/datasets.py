@@ -213,6 +213,7 @@ def import_sources(project: Project, manifest: Path, dry_run: bool = False) -> d
 def inventory(project: Project, rehash: bool = False) -> list[dict]:
     items = []
     cached = {}
+    excluded = set(project.config["collector"].get("excluded_sha256", []))
     provenance = imported_provenance(project)
     manifest = project.path("dataset-manifest.jsonl")
     if manifest.is_file() and not rehash:
@@ -235,6 +236,10 @@ def inventory(project: Project, rehash: bool = False) -> list[dict]:
         previous = cached.get(str(path.resolve()), {})
         sha = previous.get("sha256") if all(previous.get(k) == v for k, v in identity.items()) else None
         sha = sha or digest(path)
+        # A second origin (including imported, hard or local recordings)
+        # must not silently reintroduce a held-back Collector recording.
+        if sha in excluded and role not in {"unlabelled", "derived_positive"}:
+            raise ProjectError(f"Active {role} clip matches collector.excluded_sha256: {path}")
         return {
             "path": str(path),
             "role": role,

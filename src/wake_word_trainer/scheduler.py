@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import subprocess
 import threading
 import urllib.parse
@@ -26,6 +27,7 @@ DEFAULTS = {
     "idle_seconds": 1200,
     "min_new_samples": 5,
     "min_interval_hours": 20,
+    "failure_retry_seconds": 0,  # opt in to one retry within the same quiet window
     "profile": "recommended",
     "check_seconds": 30,
     "idle_command": [],
@@ -39,6 +41,19 @@ def in_window(current: time, start: str, end: str) -> bool:
     return first <= current < last if first < last else current >= first or current < last
 
 
+def _window_date(at: datetime, start: str):
+    """Local date on which the window began, including windows crossing midnight."""
+    return at.date() - timedelta(days=int(at.time() < time.fromisoformat(start)))
+
+
+def _unexpected_exit(code: int, state: str) -> bool:
+    # A crash can leave state.json at "running". A requested stop can reach us
+    # before the service publishes "stopped", so exclude termination signals too.
+    if not code or state not in {"starting", "running", "failed"}:
+        return False
+    return all(code not in (-sig, 128 + sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL))
+
+
 class IdleProbeError(RuntimeError):
     """The idle command failed; its message is the probe's own reason line."""
 
@@ -50,6 +65,10 @@ class Scheduler:
         self.status = {"enabled": bool(self.config["enabled"]), "state": "disabled"}
         self.process = None
         self.pending: list[str] = []
+        # A retry belongs to this exact automatic worker. A restart loses the
+        # exception to the persisted cooldown, never the cooldown itself.
+        self._retry: tuple[subprocess.Popen, datetime] | None = None
+        self._retrying = False
         self.stop_event = threading.Event()
         self.thread = None
         self.path = service.project.path("automatic_training.json")
@@ -67,6 +86,9 @@ class Scheduler:
             for key in ("idle_seconds", "min_new_samples", "min_interval_hours", "check_seconds"):
                 if float(self.config[key]) <= 0:
                     raise ProjectError(f"automatic_training.{key} must be positive")
+            delay = self.config["failure_retry_seconds"]
+            if type(delay) is not int or delay < 0:
+                raise ProjectError("automatic_training.failure_retry_seconds must be a nonnegative integer")
             self.status["state"] = "waiting"
 
     def _save(self):
@@ -86,7 +108,10 @@ class Scheduler:
         return value
 
     def samples(self) -> set[str]:
+        from .recordings import collector_item_allowed
+
         project = Project.load(self.service.project.root)
+        excluded = set(project.config["collector"].get("excluded_sha256", []))
         base = project.config["collector"]["url"].rstrip("/")
         if not base or urllib.parse.urlsplit(base).scheme not in ("http", "https"):
             raise ProjectError("automatic_training requires a Collector URL")
@@ -96,6 +121,8 @@ class Scheduler:
             with _get(f"{base}/api/wake_word_collector/export/{slug}{suffix}", token, timeout=10) as response:
                 data = json.load(response)
             for item in data.get(key, []):
+                if not collector_item_allowed(item, excluded):
+                    continue
                 digest = item.get("sha256")
                 if isinstance(digest, str) and len(digest) == 64:
                     samples.add(f"{key}:{digest}")
@@ -113,11 +140,15 @@ class Scheduler:
         self.status.update(idle_seconds=round(idle), in_window=night)
         self.status.pop("problems", None)
         if self.process is not None:
-            if self.process.poll() is not None:
-                if read(self.service.project).get("state") == "completed" and self.process.returncode == 0:
+            code = self.process.poll()
+            if code is not None:
+                state = read(self.service.project).get("state")
+                if state == "completed" and code == 0:
                     self.saved["baseline"] = self.pending
                     self.saved["last_completed_at"] = now()
                     self._save()
+                elif self.config["failure_retry_seconds"] and not self._retrying and _unexpected_exit(code, state):
+                    self._retry = (self.process, at)
                 self.process = None
                 self.pending = []
             elif not night or idle < float(self.config["idle_seconds"]):
@@ -140,8 +171,16 @@ class Scheduler:
         if deployment.is_file() and json.loads(deployment.read_text()).get("state") == "running":
             self.status["state"] = "rollout_active"
             return
-        last = self.saved.get("last_attempt_at")
-        if last and at < datetime.fromisoformat(last) + timedelta(hours=float(self.config["min_interval_hours"])):
+        last = datetime.fromisoformat(self.saved["last_attempt_at"]) if self.saved.get("last_attempt_at") else None
+        if self._retry is not None:
+            failed, detected = self._retry
+            start = self.config["start"]
+            if self.service.process is not failed or not last or _window_date(last, start) != _window_date(at, start):
+                self._retry = None
+            elif (at - detected).total_seconds() < self.config["failure_retry_seconds"]:
+                self.status["state"] = "retry_wait"
+                return
+        if self._retry is None and last and at < last + timedelta(hours=float(self.config["min_interval_hours"])):
             self.status["state"] = "cooldown"
             return
         from .service import gpu
@@ -169,6 +208,8 @@ class Scheduler:
             return
         code, answer = self.service.start(self.config["profile"])
         if code == 202:
+            self._retrying = self._retry is not None
+            self._retry = None
             self.process = self.service.process
             self.pending = sorted(samples)
             self.saved["last_attempt_at"] = at.isoformat()

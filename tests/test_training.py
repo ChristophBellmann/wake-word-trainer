@@ -70,6 +70,13 @@ def test_satellite_negatives_get_their_own_share(tmp_path):
         (project.features / name).mkdir(parents=True)
     weights = {Path(item["features_dir"]).name: item["sampling_weight"] for item in feature_sets(project, tmp_path)}
     assert weights["satellite_negative"] == 4.0 and weights["own_negative"] == 4.0
+    for enabled in (False, True):
+        project.config["training"]["satellite_negative_tail"] = enabled
+        strategies = {
+            Path(item["features_dir"]).name: item["truncation_strategy"] for item in feature_sets(project, tmp_path)
+        }
+        assert strategies["own_negative"] == "random"
+        assert strategies["satellite_negative"] == ("truncate_start" if enabled else "random")
 
 
 def test_missing_configured_corpus_is_visible_and_eval_stays_out_of_training(tmp_path, caplog):

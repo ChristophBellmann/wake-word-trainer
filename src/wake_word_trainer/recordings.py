@@ -89,7 +89,19 @@ def _listing(base: str, token: str, path: str, key: str, optional: bool = False)
         raise
 
 
-def collector_clips(base_url: str, token: str, slug: str, kind: str = "positive") -> list[tuple[str, str, bytes]]:
+def collector_item_allowed(item: dict, excluded: set[str]) -> bool:
+    """Apply the same content filter to scheduling and both training exports."""
+    if not excluded:
+        return True
+    digest = item.get("sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ProjectError("collector.excluded_sha256 requires a SHA-256 digest for every Collector clip")
+    return digest not in excluded
+
+
+def collector_clips(
+    base_url: str, token: str, slug: str, kind: str = "positive", *, excluded: set[str] | None = None
+) -> list[tuple[str, str, bytes]]:
     """(device, filename, wav bytes) from the collector export: the accepted clips
     (kind positive) or the clips marked as not the wake word (kind negative)."""
     base = base_url.rstrip("/")
@@ -101,12 +113,18 @@ def collector_clips(base_url: str, token: str, slug: str, kind: str = "positive"
     else:
         items = _listing(base, token, f"/api/wake_word_collector/export/{quoted}", "candidates")
     clips = []
+    excluded = excluded or set()
     for item in items:
+        if not collector_item_allowed(item, excluded):
+            continue
         device, filename = str(item.get("device", "")), str(item.get("filename", ""))
         if not SAFE_NAME.match(device) or not SAFE_NAME.match(filename) or not filename.endswith(".wav"):
             continue
         with _get(base + str(item["audio_url"]), token) as response:
-            clips.append((device, filename, response.read()))
+            data = response.read()
+        if excluded and _sha256(data) != item["sha256"]:
+            raise ProjectError("Collector clip changed since export listing; fetch again")
+        clips.append((device, filename, data))
     return clips
 
 
@@ -130,11 +148,12 @@ def fetch(project: Project) -> FetchResult:
     recordings/negative/train|eval/<device>/  no wake word
     """
     collector = project.config["collector"]
+    excluded = set(collector.get("excluded_sha256", []))
     positives, negatives = [], []
     if collector["url"]:
         token = read_token(project)
-        positives += collector_clips(collector["url"], token, project.slug)
-        negatives += collector_clips(collector["url"], token, project.slug, "negative")
+        positives += collector_clips(collector["url"], token, project.slug, excluded=excluded)
+        negatives += collector_clips(collector["url"], token, project.slug, "negative", excluded=excluded)
     positives += local_clips(project)
     hard = local_clips(project, "hard_folders")
     negatives += local_clips(project, "negative_folders")
@@ -174,6 +193,11 @@ def fetch(project: Project) -> FetchResult:
                 imported.add(path)
     for path in audio.wavs(root):
         if path not in wanted and path not in imported:
+            # Only remove the Collector mirror. An excluded local copy must
+            # remain available for review and block the subsequent preflight.
+            if excluded and (LOCAL in path.relative_to(root).parts[:-1] or path.is_relative_to(root / "hard")):
+                if _sha256(path.read_bytes()) in excluded:
+                    continue
             path.unlink()
             result.removed += 1
     for path, data in wanted.items():

@@ -294,7 +294,14 @@ def build(project: Project, downloads: Path, log: Log = print) -> dict[str, int]
     make("own", "training", own_train, repeat, 10)
     make("own_hard", "training", own_hard, repeat, 10)
     make("own_negative", "training", negative_train, max(1, repeat // 2), 1, random_window=True)
-    make("satellite_negative", "training", satellite_train, max(1, repeat // 2), 1, random_window=True)
+    make(
+        "satellite_negative",
+        "training",
+        satellite_train,
+        max(1, repeat // 2),
+        1,
+        random_window=not project.config["training"]["satellite_negative_tail"],
+    )
     make("own_negative", "validation", negative_eval, 1, 1, random_window=True)
     make("own_negative", "testing", negative_eval, 1, 1, random_window=True)
     speech = speech_clips(project, downloads)

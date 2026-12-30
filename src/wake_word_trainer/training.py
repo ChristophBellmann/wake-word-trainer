@@ -73,7 +73,11 @@ def feature_sets(project: Project, downloads: Path) -> list[dict]:
         ("own_hard", True, "truncate_start"),
         ("tts", True, "truncate_start"),
         ("own_negative", False, "random"),
-        ("satellite_negative", False, "random"),
+        (
+            "satellite_negative",
+            False,
+            "truncate_start" if project.config["training"]["satellite_negative_tail"] else "random",
+        ),
         ("speech_extra", False, "random"),
         ("background_negative", False, "random"),
         ("mined", False, "random"),
