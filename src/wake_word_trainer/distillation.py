@@ -6,6 +6,7 @@ ordinary feature folders and a hash-bound pool of Student inputs and targets.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import tempfile
@@ -167,6 +168,35 @@ def prepare(project: Project, downloads: Path) -> int:
     return len(hard)
 
 
+def targets(hard, soft, opts, positive, negative):
+    """Keep hard labels on disagreement and bound the Teacher's weighted BCE gradient."""
+    alpha = opts["weight"]
+    mode = opts.get("mode", "linear")
+    if not 0 <= alpha < 0.5:
+        raise ProjectError("Invalid distillation weight")
+    if mode == "linear":
+        values = (1 - alpha) * hard + alpha * soft
+    elif mode == "agreement":
+        if not np.isfinite([positive, negative]).all() or min(positive, negative) <= 0:
+            raise ProjectError("Invalid class weights for agreement distillation")
+        # A tie is not agreement. BCE's logit gradient is w * (p - target).
+        # Scale the shift so neither class gets a larger Teacher correction
+        # solely because its hard-label errors carry a larger penalty.
+        agrees = np.where(hard == 1, soft > 0.5, soft < 0.5)
+        ratio = np.where(hard == 1, positive, negative) / min(positive, negative)
+        values = hard + np.where(agrees, alpha * (soft - hard) / ratio, 0)
+    else:
+        raise ProjectError("Unknown distillation mode")
+    result = values.astype(np.float32)
+    if np.any((result >= 0.5) != hard):
+        raise ProjectError("Distillation weight too close to the float32 class boundary")
+    return result
+
+
+def _target_digest(values):
+    return hashlib.sha256(np.asarray(values, dtype="<f4").tobytes()).hexdigest()
+
+
 def settings(project: Project) -> dict:
     opts = project.config["training"]["distillation"]
     if not opts["teachers"]:
@@ -178,8 +208,21 @@ def settings(project: Project) -> dict:
     info = json.loads(meta.read_text())
     if any(info.get(k) != v for k, v in _identity(project).items()) or digest(path) != info["sha256"]:
         raise ProjectError("Stale distillation features, rebuild before training")
-    size = int(project.config["training"]["batch_size"])
-    return {"distillation": {**info, "weight": opts["weight"], "paired_per_batch": int(size * opts["batch_fraction"])}}
+    training = project.config["training"]
+    size = int(training["batch_size"])
+    info.update(
+        mode=opts.get("mode", "linear"), weight=opts["weight"], paired_per_batch=int(size * opts["batch_fraction"])
+    )
+    result = {"distillation": info}
+    if info["mode"] == "agreement":
+        # Older workers copy the options into their report even if they only
+        # implement linear mixing. Require a digest of the actual targets too.
+        with np.load(path, allow_pickle=False) as pool:
+            expected = targets(
+                pool["hard"], pool["soft"], opts, training["positive_class_weight"], training["negative_class_weight"]
+            )
+        result["distillation_targets_sha256"] = _target_digest(expected)
+    return result
 
 
 def paired_batches(iterator, config, stats):
@@ -193,20 +236,16 @@ def paired_batches(iterator, config, stats):
     with np.load(path, allow_pickle=False) as pool:
         x, hard, soft = pool["x"], pool["hard"], pool["soft"]
     _check(x, hard, soft)
-    count, alpha = opts["paired_per_batch"], opts["weight"]
+    count = opts["paired_per_batch"]
     frames, bins = config["training_input_shape"]
-    if (
-        not 0 <= alpha < 0.5
-        or not 1 <= count < config["batch_size"]
-        or bins != x.shape[2]
-        or frames < 1
-        or len(x) != opts["examples"]
-    ):
+    if not 1 <= count < config["batch_size"] or bins != x.shape[2] or frames < 1 or len(x) != opts["examples"]:
         raise ProjectError("Incompatible paired Student batch")
-    # BCE is linear in y. This is (1-alpha)*BCE(hard) + alpha*BCE(teacher).
-    targets = ((1 - alpha) * hard + alpha * soft).astype(np.float32)[:, None]
-    if np.any((targets[:, 0] >= 0.5) != hard):
-        raise ProjectError("Distillation weight too close to the float32 class boundary")
+    labels_paired = targets(hard, soft, opts, config["positive_class_weight"][0], config["negative_class_weight"][0])
+    if opts.get("mode") == "agreement":
+        actual = _target_digest(labels_paired)
+        if actual != config.get("distillation_targets_sha256"):
+            raise ProjectError("Distillation targets differ from the requested class weighting")
+        stats["distillation_targets_sha256"] = actual
     rng = np.random.default_rng(config.get("seed"))
     stats["distillation"] = opts
     weights = np.ones((count, 1), np.float32)
@@ -218,6 +257,6 @@ def paired_batches(iterator, config, stats):
         paired = np.pad(x[index], ((0, 0), (frames - x.shape[1], 0), (0, 0)))
         yield (
             tf.concat((inputs[:-count], paired), axis=0),
-            tf.concat((labels[:-count], targets[index]), axis=0),
+            tf.concat((labels[:-count], labels_paired[index, None]), axis=0),
             tf.concat((penalties[:-count], weights), axis=0),
         )

@@ -17,6 +17,7 @@ Layout (everything below the project folder, nothing elsewhere):
 from __future__ import annotations
 
 import copy
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -112,7 +113,7 @@ DEFAULTS: dict[str, Any] = {
         # Additional training examples from confirmed satellite false activations.
         "trigger_mining": False,
         # Pinned strict Teacher checkpoints. Empty disables the paired training stream.
-        "distillation": {"teachers": [], "weight": 0.2, "batch_fraction": 0.125},
+        "distillation": {"teachers": [], "weight": 0.2, "batch_fraction": 0.125, "mode": "linear"},
         # Sampling weights in the training batches.
         "weights": {
             "own": 3.0,
@@ -272,8 +273,20 @@ class Project:
         ):
             raise ProjectError("trigger_mining requires a cutoff in (0,1) and a positive sample limit")
         distillation = config["training"]["distillation"]
-        if not isinstance(distillation, dict) or set(distillation) != {"teachers", "weight", "batch_fraction"}:
+        if not isinstance(distillation, dict) or set(distillation) - {"mode"} != {
+            "teachers",
+            "weight",
+            "batch_fraction",
+        }:
             raise ProjectError("Invalid training.distillation configuration")
+        mode = distillation.get("mode", "linear")
+        if mode not in ("linear", "agreement"):
+            raise ProjectError("training.distillation.mode must be linear or agreement")
+        if mode == "agreement":
+            for key in ("positive_class_weight", "negative_class_weight"):
+                value = config["training"][key]
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise ProjectError(f"Agreement distillation requires a finite, positive training.{key}")
         teachers = distillation["teachers"]
         if (
             not isinstance(teachers, list)

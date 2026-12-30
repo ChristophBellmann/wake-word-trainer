@@ -326,6 +326,10 @@ def train(
         raise ProjectError(f"Training failed (exit {returncode}); see training.log")
     if "distillation" in parameters:
         stats = json.loads(performance.read_text()) if performance.is_file() else {}
-        if stats.get("input", {}).get("distillation") != parameters["distillation"]:
+        actual = stats.get("input", {})
+        if actual.get("distillation") != parameters["distillation"] or (
+            "distillation_targets_sha256" in parameters
+            and actual.get("distillation_targets_sha256") != parameters["distillation_targets_sha256"]
+        ):
             raise ProjectError("Training worker did not confirm the requested distillation inputs")
     return model

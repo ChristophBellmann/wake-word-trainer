@@ -49,6 +49,7 @@ def test_disabled_and_invalid_profiles(project):
         ("weight", float("nan")),
         ("batch_fraction", 0),
         ("batch_fraction", 0.01),
+        ("mode", "other"),
     ]:
         old, opts[key] = opts[key], bad
         with pytest.raises(ProjectError):
@@ -194,3 +195,87 @@ def test_training_rejects_worker_ignoring_paired_data(project, pool):
 def test_reject_invalid_probabilities(bad):
     with pytest.raises(ProjectError, match="Invalid paired"):
         distillation._check(np.zeros((2, 4, 40)), np.array([1, 0]), np.array([0.6, bad]))
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, None, np.inf, np.nan])
+def test_agreement_requires_finite_positive_class_weights(project, bad):
+    settings = project.config["training"]
+    settings["distillation"]["mode"] = "agreement"
+    settings["negative_class_weight"] = bad
+    with pytest.raises(ProjectError, match="negative_class_weight"):
+        project.validate()
+
+
+def test_legacy_programmatic_settings_still_apply_linear_mixing(project, pool):
+    project.config["training"]["distillation"].pop("mode")
+    project.validate()
+    params = training.config(project, project.downloads)
+    assert params["distillation"]["mode"] == "linear"
+    assert "distillation_targets_sha256" not in params
+    with np.load(pool, allow_pickle=False) as data:
+        values = distillation.targets(data["hard"], data["soft"], params["distillation"], 1, 20)
+    np.testing.assert_array_equal(values, np.array([0.2, 0.8], np.float32))
+
+
+def test_agreement_respects_disagreements_ties_and_weighted_gradient():
+    hard = np.array([0, 0, 0, 0, 1, 1, 1, 1], np.float32)
+    soft = np.array([0.4, 0.5, 0.51, 1, 0.6, 0.5, 0.49, 0], np.float32)
+    opts = {"mode": "agreement", "weight": 0.1}
+    actual = distillation.targets(hard, soft, opts, 1, 20)
+    np.testing.assert_allclose(actual, [0.002, 0, 0, 0, 0.96, 1, 1, 1], atol=1e-7)
+    # Opposite labels with equal confidence have opposite, equally large
+    # effects on weighted BCE, even with an asymmetric class penalty.
+    for pos, neg in [(1, 20), (20, 1), (2, 2), (0.25, 5)]:
+        target = distillation.targets(hard, soft, opts, pos, neg)
+        change = np.where(hard == 1, pos, neg) * (hard - target)
+        np.testing.assert_allclose(change, np.array([-0.04, 0, 0, 0, 0.04, 0, 0, 0]) * min(pos, neg), atol=1e-6)
+    np.testing.assert_array_equal(distillation.targets(hard, soft, {**opts, "weight": 0}, 1, 20), hard)
+    with pytest.raises(ProjectError, match="mode"):
+        distillation.targets(hard, soft, {**opts, "mode": "unknown"}, 1, 20)
+
+
+def test_worker_echo_of_options_is_not_proof_of_agreement(project, pool):
+    project.config["training"]["distillation"].update(mode="agreement", weight=0.1)
+    params = training.config(project, project.downloads)
+    assert "distillation_targets_sha256" in params
+
+    def echo(*args, **kwargs):
+        path = project.model_dir / training.TFLITE
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"old worker")
+        copied = {"input": {"distillation": params["distillation"]}}
+        (project.model_dir / "performance.json").write_text(json.dumps(copied))
+        return SimpleNamespace(returncode=0)
+
+    with pytest.raises(ProjectError, match="did not confirm"):
+        training.train(project, project.downloads, runner=echo, resume=False)
+
+
+@pytest.mark.slow
+def test_agreement_worker_uses_checked_targets(project, pool):
+    import hashlib
+
+    pytest.importorskip("tensorflow")
+    project.config["training"]["distillation"].update(mode="agreement", weight=0.1)
+    with np.load(pool, allow_pickle=False) as data:
+        x, hard = data["x"], data["hard"]
+    np.savez(pool, x=x, hard=hard, soft=np.array([0.25, 0.75], np.float32))
+    meta = pool.with_suffix(".json")
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), "sha256": datasets.digest(pool)}))
+    config = training.config(project, project.downloads)
+    expected = np.array([0.00125, 0.975], dtype="<f4")
+    digest = hashlib.sha256(expected.tobytes()).hexdigest()
+    assert config["distillation_targets_sha256"] == digest
+    config["training_input_shape"] = [4, 40]
+    original = (np.zeros((16, 4, 40), np.float32), np.zeros((16, 1), np.float32), np.ones((16, 1), np.float32))
+    stats = {}
+    seen = set()
+    for xs, ys, _ in distillation.paired_batches(iter([original] * 5), config, stats):
+        index = np.asarray(xs)[-2:, 0, 0].astype(int) - 1
+        seen.update(index)
+        np.testing.assert_array_equal(np.asarray(ys)[-2:, 0], expected[index])
+    assert seen == {0, 1}
+    assert stats["distillation_targets_sha256"] == digest
+    config["negative_class_weight"] = [1.0]
+    with pytest.raises(ProjectError, match="targets differ"):
+        next(distillation.paired_batches(iter([original]), config, {}))
