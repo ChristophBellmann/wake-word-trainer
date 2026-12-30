@@ -35,6 +35,8 @@ def test_legacy_import_preserves_logits_and_no_longer_needs_source(tmp_path):
     original.unlink()
     config.unlink()
     teacher = Teacher(target, device="cpu")
+    assert teacher.strict_wake_word is False
+    assert teacher.train_sha256 == teacher.eval_sha256 == frozenset()
     samples = np.sin(np.arange(48000) * 0.1).astype(np.float32) * 0.1
     features = Frontend(Parameters()).windows(samples)
     with torch.inference_mode():
