@@ -2,12 +2,13 @@
 
 import json
 import sys
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from wake_word_trainer import audit, deployment, evaluate
+from wake_word_trainer import audit, deployment, evaluate, pipeline
 from wake_word_trainer.project import Project, ProjectError
 
 
@@ -64,7 +65,10 @@ def test_evaluation_and_audit_each_use_fresh_int8_streams(tmp_path, monkeypatch)
             return (features[:, 0].astype(float) + 128) / 255
 
     def frontend(samples, step):
-        return np.full((3, 40), (653 if samples.max() else 650) * 10 / 256, np.float32)
+        # Flip both decisions at exactly 7 ms offset.
+        shifted = len(samples) == 24001 + 7 * 16
+        trigger = bool(samples.max()) != shifted
+        return np.full((3, 40), (653 if trigger else 650) * 10 / 256, np.float32)
 
     monkeypatch.setitem(sys.modules, "microwakeword.inference", SimpleNamespace(Model=Model))
     monkeypatch.setitem(
@@ -76,11 +80,17 @@ def test_evaluation_and_audit_each_use_fresh_int8_streams(tmp_path, monkeypatch)
     monkeypatch.setattr(evaluate.audio, "read", lambda path: np.array([float(str(path) == str(clips[0]))]))
     result = evaluate.measure(p, model, tmp_path, 2)
     primary, lower = evaluate.report(p, result, 204, 0.5).device_points
-    assert sorted(seen) == [3, 3, 102, 102]
+    assert sorted(seen) == [3] * 20 + [102, 102]
     assert primary["ambient_events"] == 2
     assert primary["positives"] == {"room": {"clips": 1, "triggered": 1}}
     assert primary["negatives"] == {"room": {"clips": 1, "triggered": 0}}  # equality with code 250
     assert lower["negatives"]["room"]["triggered"] == 1
+    assert primary["phase_test"] == {
+        "period_ms": 10,
+        "positives": {"room": {"clips": 1, "triggered": 0}},
+        "negatives": {"room": {"clips": 1, "triggered": 1}},
+    }
+    assert lower["phase_test"]["positives"]["room"]["triggered"] == 1
 
     items = [
         {"sha256": key * 64, "sources": [{"label": "unlabelled", "path": str(path)}]}
@@ -90,7 +100,7 @@ def test_evaluation_and_audit_each_use_fresh_int8_streams(tmp_path, monkeypatch)
     monkeypatch.setattr(audit, "Recognizer", lambda *_: lambda samples: ("", []))
     audit.run(p, [], p.path("audit"), models=[model])
     rows = [json.loads(line) for line in p.path("audit", "clips.jsonl").read_text().splitlines()]
-    assert len(seen) == 6 and all("error" not in row for row in rows)
+    assert len(seen) == 24 and all("error" not in row for row in rows)
     assert [row["scores"][0]["peak"] for row in rows] == [251 / 255, 250 / 255]
     for row in rows:
         assert row["scores"][0]["cutoff"] == 250 / 255
@@ -122,7 +132,7 @@ def comparison(tmp_path, monkeypatch):
         # At both manifests no false activations. Only the deployed model
         # triggers on the first negative at the real primary setting.
         paths = [p.recordings / room / f"{n}.wav" for room in ("east", "west") for n in range(2)]
-        return evaluate.Measurement(
+        m = evaluate.Measurement(
             model=path,
             window=window,
             positives=paths,
@@ -133,6 +143,9 @@ def comparison(tmp_path, monkeypatch):
             faph=np.zeros(256),
             hours=20.0,
         )
+        for clips, peaks in ((m.positives, m.positive_peaks), (m.negatives, m.negative_peaks)):
+            m.satellite_peaks.update({f: np.repeat(value, 30) for f, value in zip(clips, peaks, strict=True)})
+        return m
 
     monkeypatch.setattr(evaluate, "measure", measure)
     monkeypatch.setattr(deployment.subprocess, "run", lambda *a, **k: pytest.fail("unexpected deployment"))
@@ -150,6 +163,74 @@ def test_manifest_and_device_results_are_both_required(comparison):
     assert deployment.device_decision(new, old, p.config["evaluation"])[0]
     assert not deployment.decision(dict(new, recall=0.25), old, p.config["evaluation"])[0]
     assert not deployment.decision(dict(new, false_accepts_per_hour=0.05), old, p.config["evaluation"])[0]
+
+
+@pytest.mark.parametrize("case", ["missing", "both_missing", "period", "clips", "negative", "positive", "override"])
+def test_phase_regressions_and_incomplete_sweeps_block_release(comparison, case):
+    p, _, _ = comparison
+    result = deployment.assess(p, p.root)
+    new, old = result["candidate"], result["reference"]
+    primary, lower, _ = new["device_points"]
+    phase = primary["phase_test"]
+    if case == "missing":
+        del phase["negatives"]["east"]
+    elif case == "both_missing":
+        del primary["phase_test"], old["device_points"][0]["phase_test"]
+    elif case == "period":
+        phase["period_ms"] = 20
+    elif case == "clips":
+        phase["positives"]["west"]["clips"] += 1
+    elif case == "negative":
+        phase["negatives"]["east"]["triggered"] = 1
+    elif case == "positive":
+        phase["positives"]["west"]["triggered"] = 0
+    else:
+        lower["phase_test"]["negatives"]["east"]["triggered"] += 1
+    assert not deployment.decision(new, old, p.config["evaluation"])[0]
+
+
+def test_select_round_at_device_cutoffs_before_using_tuned_recall(comparison):
+    p, _, _ = comparison
+    settings = p.config["evaluation"]
+    result = deployment.assess(p, p.root)
+    old = evaluate.Report(**result["reference"])
+    new = evaluate.Report(**result["candidate"])
+    new.recall, old.recall = 0.6, 0.8
+    assert pipeline.better(new, old, settings)
+    assert not pipeline.better(old, new, settings)
+    silent = deepcopy(new)
+    silent.recall = 0.0
+    assert not pipeline.better(silent, old, settings)
+    assert pipeline.better(old, new)
+    assert not pipeline.better(new, old, {})
+    tied = deepcopy(new)
+    tied.recall = 0.9
+    assert pipeline.better(tied, new, settings)
+    tied.device_points[2]["phase_test"]["positives"]["west"]["triggered"] -= 1
+    assert not pipeline.better(tied, new, settings)
+    tied.device_points.clear()
+    assert not pipeline.better(tied, new, settings)
+
+
+def test_incremental_round_progress_never_relaxes_release(comparison):
+    p, _, _ = comparison
+    settings = p.config["evaluation"]
+    result = deployment.assess(p, p.root)
+    old = evaluate.Report(**result["reference"])
+    new = evaluate.Report(**result["candidate"])
+    for row in (old, new):
+        row.device_points[0]["phase_test"]["negatives"]["west"]["triggered"] += 1
+    assert pipeline.better(new, old, settings)
+    assert not deployment.decision(result["candidate"], result["reference"], settings)[0]
+
+
+def test_phase_improvement_alone_cannot_bypass_existing_release_gate(comparison):
+    p, _, _ = comparison
+    result = deployment.assess(p, p.root)
+    new = result["candidate"]
+    old = deepcopy(new)
+    old["device_points"][0]["phase_test"]["negatives"]["east"]["triggered"] = 1
+    assert not deployment.decision(new, old, p.config["evaluation"])[0]
 
 
 @pytest.mark.parametrize("which", ["candidate", "reference"])

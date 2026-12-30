@@ -3,8 +3,8 @@
 Round 1 can mine satellite negatives using the reference model. Each further
 round first mines what the best model wrongly reacts to, then continues
 training with it. Every round is evaluated
-on the same held-out data; the best round (highest recall within the false
-activation budget, then fewest false activations) is exported.
+on the same held-out data. Configured device operating points take precedence
+over recall and false activations at separately tuned cutoffs.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
-from . import mining
+from . import calibration, mining
 from .evaluate import Report, evaluate
 from .export import export
 from .features import build
@@ -30,7 +30,15 @@ from .tts import generate
 
 Log = Callable[[str], None]
 
-CHECKPOINT_FILES = ("restore", "best_weights.weights.h5", "last_weights.weights.h5", "training_config.yaml")
+CHECKPOINT_FILES = (
+    "restore",
+    "best_weights.weights.h5",
+    "last_weights.weights.h5",
+    "training_config.yaml",
+    "performance.json",
+    "training_control.json",
+    calibration.RECEIPT,
+)
 
 
 def snapshot_checkpoint(source: Path, target: Path) -> None:
@@ -60,11 +68,21 @@ def restore_checkpoint(source: Path, target: Path) -> None:
             shutil.copy2(path, destination)
 
 
-def better(new: Report, old: Report | None) -> bool:
+def better(new: Report, old: Report | None, settings: dict | None = None) -> bool:
     if old is None or old.recall is None:
         return new.recall is not None
-    if new.recall is None:
+    if new.recall is None or (not new.recall and old.recall > 0):
         return False
+    if settings and settings.get("device_cutoffs"):
+        from .deployment import compare_devices
+
+        if new.positive_source != old.positive_source:
+            return False
+        progress, _ = compare_devices(
+            new.device_points, old.device_points, settings, selection=True, own=new.positive_source == "own"
+        )
+        if progress is not None:
+            return progress
     if new.recall != old.recall:
         return new.recall > old.recall
     return (new.false_accepts_per_hour or 0) < (old.false_accepts_per_hour or 0)
@@ -181,6 +199,8 @@ def _run(
                 on_step=lambda step: state.update(step_current=step),
                 gpu_handle=gpu_handle,
             )
+            if calibration.enabled(settings):
+                training_data[number]["calibration"] = calibration.verify(project.model_dir, model)
             state.update(phase="evaluate", step_current=int(settings["steps"]))
             report = evaluate(project, model, downloads)
             log(f"Round {number}: {report.summary()}")
@@ -190,7 +210,7 @@ def _run(
             )
             if best is None and report.probability_cutoff is None:
                 raise ProjectError(report.summary())
-            if better(report, best):
+            if better(report, best, project.config["evaluation"]):
                 best, best_round = report, number
                 snapshot_checkpoint(project.model_dir, accepted_checkpoint)
                 state.update(accepted_rounds=int(state.data["accepted_rounds"]) + 1)

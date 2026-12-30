@@ -25,50 +25,101 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def device_decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, str]:
-    """Require a clean, improved primary setting and no regressions at any override."""
+def _device_groups(point: dict, own: bool) -> dict | None:
+    """Check that the phase sweep covers exactly the satellite recordings."""
+    from .features import STEP_MS
+    from .recordings import LOCAL
+
+    groups = {label: point.get(label, {}) for label in ("positives", "negatives")}
+    phase = point.get("phase_test", {})
+    for label in ("positives", "negatives"):
+        normal = groups[label]
+        expected = {key for key in normal if key != LOCAL and (own or label == "negatives")}
+        robust = phase.get(label, {})
+        if expected != robust.keys():
+            return None
+        if expected:
+            period = phase.get("period_ms")
+            if type(period) is not int or period <= 0 or period % STEP_MS:
+                return None
+            for device, row in robust.items():
+                base = normal[device]
+                if row["clips"] != base["clips"]:
+                    return None
+                if label == "positives" and row["triggered"] > base["triggered"]:
+                    return None
+                if label == "negatives" and row["triggered"] < base["triggered"]:
+                    return None
+            groups["phase_" + label] = robust
+    return groups
+
+
+def compare_devices(
+    candidate: list[dict], reference: list[dict], settings: dict, *, selection: bool = False, own: bool = True
+) -> tuple[bool | None, str]:
+    """True for progress, None for a tie, False for a regression or incomplete data.
+
+    Mining rounds may make incremental progress towards zero false alarms.
+    Release always requires a clean primary setting and a primary improvement.
+    """
     codes = settings.get("device_cutoffs", [])
-    for row in (candidate, reference):
-        if [p["code"] for p in row.get("device_points", [])] != codes:
+    for points in (candidate, reference):
+        if not codes or [p.get("code") for p in points] != codes:
             return False, "Missing or stale device measurements"
     improved = False
-    for new, old in zip(candidate["device_points"], reference["device_points"], strict=True):
+    for new, old in zip(candidate, reference, strict=True):
         primary = new["code"] == codes[0]
         if new["window"] != old["window"] or new["window"] != settings["sliding_window_size"]:
             return False, "Different device windows"
         hours = new["ambient_hours"]
         if not hours > 0 or hours != old["ambient_hours"]:
             return False, "Different ambient exposure"
-        if primary and new["ambient_events"]:
+        if not selection and primary and new["ambient_events"]:
             return False, "Ambient false activation at primary device cutoff"
-        if new["ambient_events"] > old["ambient_events"] or new["ambient_events"] > hours * float(
-            settings["max_false_accepts_per_hour"]
+        if new["ambient_events"] > old["ambient_events"] or (
+            not selection and new["ambient_events"] > hours * float(settings["max_false_accepts_per_hour"])
         ):
             return False, "More ambient false activations or over budget at device cutoff"
-        if primary and new["ambient_events"] < old["ambient_events"]:
+        if (primary or selection) and new["ambient_events"] < old["ambient_events"]:
             improved = True
-        for label in ("positives", "negatives"):
-            groups, previous = new[label], old[label]
-            if not groups or groups.keys() != previous.keys():
+        current, previous = _device_groups(new, own), _device_groups(old, own)
+        if (
+            current is None
+            or previous is None
+            or current.keys() != previous.keys()
+            or (new.get("phase_test", {}).get("period_ms") != old.get("phase_test", {}).get("period_ms"))
+        ):
+            return False, "Missing or inconsistent device phase measurements"
+        for label, groups in current.items():
+            if groups.keys() != previous[label].keys() or (not groups and (not selection or label == "positives")):
                 return False, "Missing device recordings"
             for device, group in groups.items():
-                before = previous[device]
-                if group["clips"] != before["clips"]:
-                    return False, "Different device recordings"
+                before = previous[label][device]
+                if group["clips"] != before["clips"] or not all(
+                    0 <= row["triggered"] <= row["clips"] for row in (group, before)
+                ):
+                    return False, "Different or invalid device recordings"
                 change = group["triggered"] - before["triggered"]
-                if label == "negatives":
-                    if primary and group["triggered"]:
-                        return False, "False activation on held-out recordings at primary device cutoff"
+                if label.endswith("negatives"):
+                    if not selection and primary and group["triggered"]:
+                        return False, f"False activation on {device} ({label}) at primary device cutoff"
                     change = -change
                 if change < 0:
-                    return False, f"Regression on {label} at device cutoff {new['code']}"
-                if primary and change > 0:
+                    return False, f"Regression on {device} ({label}) at device cutoff {new['code']}"
+                # The sweep adds a veto. Release still requires improvement
+                # at the original primary operating point.
+                if (selection or (primary and not label.startswith("phase_"))) and change > 0:
                     improved = True
-        if primary and not sum(group["triggered"] for group in new["positives"].values()):
+        if not selection and primary and not sum(group["triggered"] for group in new["positives"].values()):
             return False, "No detections at primary device cutoff"
     if not improved:
-        return False, "No measured improvement at primary device cutoff"
+        return None, "No measured improvement at primary device cutoff"
     return True, "Improved at primary device cutoff without device regressions"
+
+
+def device_decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, str]:
+    passed, reason = compare_devices(candidate.get("device_points", []), reference.get("device_points", []), settings)
+    return passed is True, reason
 
 
 def decision(candidate: dict, reference: dict, settings: dict) -> tuple[bool, str]:

@@ -248,6 +248,7 @@ class Measurement:
     faph: np.ndarray
     hours: float
     ambient_event_counting: dict | None = None
+    satellite_peaks: dict[Path, np.ndarray] = field(default_factory=dict)
 
     def recall(self, index: int) -> float:
         return float((self.positive_peaks > CUTOFFS[index]).mean()) if len(self.positive_peaks) else 0.0
@@ -326,11 +327,21 @@ def measure(project: Project, model_path: Path, downloads: Path, window: int, am
             quantized=quantized,
         )
 
-    def peak(path: Path) -> float:
+    satellite_peaks = {}
+
+    def peak(path: Path, satellite: bool) -> float:
         samples = audio.read(path)
-        padded = np.concatenate([np.zeros(audio.RATE, np.float32), samples, np.zeros(audio.RATE // 2, np.float32)])
-        averaged = scores(generate_features_for_clip(padded, STEP_MS))
-        return float(averaged.max()) if len(averaged) else 0.0
+        # A trigger can depend on where speech starts relative to the frontend
+        # and the inference stride. Sweep one period at 1 ms resolution.
+        period = int(model.stride) * STEP_MS if device and satellite else 1
+        peaks = np.empty(period)
+        for offset in range(period):
+            padded = np.pad(samples, (audio.RATE + offset * audio.RATE // 1000, audio.RATE // 2))
+            averaged = scores(generate_features_for_clip(padded, STEP_MS))
+            peaks[offset] = averaged.max() if len(averaged) else 0.0
+        if device and satellite:
+            satellite_peaks[path] = peaks
+        return float(peaks[0])
 
     positives, source = _positives(project)
     negatives = audio.wavs(project.recordings / "negative" / "eval")
@@ -348,9 +359,10 @@ def measure(project: Project, model_path: Path, downloads: Path, window: int, am
         window=window,
         positives=positives,
         positive_source=source,
-        positive_peaks=np.array([peak(path) for path in positives]),
+        positive_peaks=np.array([peak(path, source == "own" and path.parent.name != LOCAL) for path in positives]),
         negatives=negatives,
-        negative_peaks=np.array([peak(path) for path in negatives]),
+        negative_peaks=np.array([peak(path, path.parent.name != LOCAL) for path in negatives]),
+        satellite_peaks=satellite_peaks,
         faph=faph,
         hours=hours,
         ambient_event_counting={
@@ -379,7 +391,7 @@ def device_point(m: Measurement, code: int) -> dict:
             group["triggered"] += int(peak > CUTOFFS[code])
         return groups
 
-    return {
+    point = {
         "code": code,
         "window": m.window,
         "positives": counts(m.positives, m.positive_peaks),
@@ -387,6 +399,18 @@ def device_point(m: Measurement, code: int) -> dict:
         "ambient_events": round(float(m.faph[code]) * m.hours),
         "ambient_hours": m.hours,
     }
+    if m.satellite_peaks:
+        # Count each recording once. A positive must pass every offset, a
+        # negative fails if any offset triggers. Keep normal peaks separate.
+        positive = [p for p in m.positives if p in m.satellite_peaks]
+        negative = [p for p in m.negatives if p in m.satellite_peaks]
+        (period,) = {len(row) for row in m.satellite_peaks.values()}
+        point["phase_test"] = {
+            "period_ms": period,
+            "positives": counts(positive, (m.satellite_peaks[p].min() for p in positive)),
+            "negatives": counts(negative, (m.satellite_peaks[p].max() for p in negative)),
+        }
+    return point
 
 
 def report(project: Project, m: Measurement, index: int | None, budget: float) -> Report:
