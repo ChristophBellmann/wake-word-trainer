@@ -98,8 +98,15 @@ def train(model, config, processor, backend):
 
     compile_model(model)
     root = Path(config["train_dir"])
+    checkpoint_dir = root / "restore"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = tf.train.Checkpoint(optimizer=model.optimizer, model=model)
-    checkpoint.restore(tf.train.latest_checkpoint(str(root / "restore")))
+    previous = tf.train.latest_checkpoint(str(checkpoint_dir))
+    if previous is not None:
+        # Create Adam's moments before restoration so the first update uses
+        # the same optimizer state as the selected model.
+        model.optimizer.build(model.trainable_variables)
+        checkpoint.restore(previous).assert_existing_objects_matched()
     iterator, input_stats = batches(processor, config)
     if config.get("distillation"):
         from .distillation import paired_batches
@@ -116,13 +123,11 @@ def train(model, config, processor, backend):
     )
     step = make_step(model, config)
     evaluations, timings, count = [], [], 0
-    best_max, best_min = 0.0, 10000.0
+    best_max, best_min, best_step = 0.0, 10000.0, 0
     scheduled_rate = float(config["learning_rates"][0])
     steps = sum(config["training_steps"])
     started = time.monotonic()
     interval_started = started
-    checkpoint_dir = root / "restore"
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
     for number in range(1, steps + 1):
         model.optimizer.learning_rate.assign(scheduled_rate * controller.multiplier)
         begin = time.monotonic()
@@ -155,7 +160,7 @@ def train(model, config, processor, backend):
                 or (minimum == best_min and quality > best_max)
             )
             if improved:
-                best_max, best_min = quality, minimum
+                best_max, best_min, best_step = quality, minimum, number
                 model.save_weights(str(root / "best_weights.weights.h5"))
                 checkpoint.save(file_prefix=str(checkpoint_dir / "ckpt"))
             controller.observe(quality, scheduled_rate)
@@ -175,7 +180,12 @@ def train(model, config, processor, backend):
             if controller.stop:
                 print(f"Early stopping at step {number}", flush=True)
                 break
-    checkpoint.save(file_prefix=str(checkpoint_dir / "ckpt"))
+    # Keep restore/checkpoint pointing at the same validation step as
+    # best_weights. A separate checkpoint index preserves the final state
+    # for analysis without making it the starting point of the next round.
+    last_dir = checkpoint_dir / "last"
+    last_dir.mkdir(exist_ok=True)
+    checkpoint.save(file_prefix=str(last_dir / "ckpt"))
     model.save_weights(str(root / "last_weights.weights.h5"))
     (root / "training_control.json").write_text(json.dumps(evaluations, indent=2))
     (root / "performance.json").write_text(
@@ -184,6 +194,7 @@ def train(model, config, processor, backend):
                 "engine": "optimized",
                 "input": input_stats,
                 "steps": count,
+                "best_step": best_step,
                 "seconds": time.monotonic() - started,
                 "input_seconds": sum(row["input_s"] for row in timings),
                 "compute_seconds": sum(row["compute_s"] for row in timings),

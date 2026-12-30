@@ -265,6 +265,8 @@ def train(
         ]
         roots += [downloads / "negative_datasets" / name for name in project.config["negatives"]["feature_sets"]]
         check_features(roots)
+    from . import calibration
+
     parameters = config(project, downloads)
     if not resume:
         # microWakeWord creates the folder itself and refuses an existing one unless it resumes.
@@ -313,7 +315,8 @@ def train(
     command = [*executor, *command]
     model = project.model_dir / TFLITE
     performance = project.model_dir / "performance.json"
-    if "distillation" in parameters:
+    (project.model_dir / calibration.RECEIPT).unlink(missing_ok=True)
+    if "distillation" in parameters or calibration.enabled(parameters):
         performance.unlink(missing_ok=True)
     model.unlink(missing_ok=True)  # never mistake the previous round's model for this one
     if runner is not None:
@@ -332,4 +335,6 @@ def train(
             and actual.get("distillation_targets_sha256") != parameters["distillation_targets_sha256"]
         ):
             raise ProjectError("Training worker did not confirm the requested distillation inputs")
+    if calibration.enabled(parameters):
+        calibration.verify(project.model_dir, model)
     return model

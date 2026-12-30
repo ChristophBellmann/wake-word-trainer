@@ -241,3 +241,8 @@ def test_tfrecord_cache_is_unaugmented_reused_and_invalidated_on_sources(tmp_pat
     (source / "data.ninja").write_bytes(b"changed")
     updated, third = tfrecord(processor, config, 8)
     assert updated != path and not third["reused"]
+    import hashlib
+
+    sample = np.array([0.03125] * 8 + [1, 1], np.float32).tobytes()
+    expected = hashlib.sha256(sample * 8).hexdigest()
+    assert first["content_sha256"] == second["content_sha256"] == third["content_sha256"] == expected

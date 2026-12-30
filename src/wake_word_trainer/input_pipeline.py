@@ -21,7 +21,7 @@ def signature(config: dict, count: int) -> dict:
             stat = path.stat()
             files.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     return {
-        "version": 1,
+        "version": 2,
         "examples": count,
         "shape": list(config["training_input_shape"]),
         "length": config["spectrogram_length"],
@@ -36,29 +36,47 @@ def raw_batch(processor, config, size):
     return np.asarray(x, np.float32), np.asarray(y, np.float32).reshape(-1, 1), np.asarray(w, np.float32).reshape(-1, 1)
 
 
+def cache_dir(config: dict) -> Path:
+    return Path(config.get("input_cache_dir", Path(config["train_dir"]).parent / "input_cache"))
+
+
 def tfrecord(processor, config: dict, examples: int) -> tuple[Path, dict]:
     import tensorflow as tf
 
     stamp = signature(config, examples)
     key = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()
-    root = Path(config.get("input_cache_dir", str(Path(config["train_dir"]).parent / "input_cache")))
+    root = cache_dir(config)
     root.mkdir(parents=True, exist_ok=True)
     path, metadata = root / f"{key}.tfrecord", root / f"{key}.json"
     start = time.monotonic()
-    if path.is_file() and metadata.is_file() and json.loads(metadata.read_text()) == stamp:
-        return path, {"reused": True, "examples": examples, "seconds": time.monotonic() - start, "signature": key}
+    if path.is_file() and metadata.is_file():
+        cached = json.loads(metadata.read_text())
+        if cached.get("stamp") == stamp and cached.get("content_sha256"):
+            return path, {
+                "reused": True,
+                "examples": examples,
+                "seconds": time.monotonic() - start,
+                "signature": key,
+                "content_sha256": cached["content_sha256"],
+            }
     temporary = path.with_suffix(".part")
+    # Unlike the local cache key, this fingerprint is comparable across hosts.
+    content = hashlib.sha256()
     with tf.io.TFRecordWriter(str(temporary)) as writer:
         written = 0
         while written < examples:
             size = min(512, examples - written)
             xs, ys, ws = raw_batch(processor, config, size)
             for x, y, w in zip(xs, ys, ws, strict=True):
+                samples = x.tobytes()
+                content.update(samples)
+                content.update(y.tobytes())
+                content.update(w.tobytes())
                 row = tf.train.Example(
                     features=tf.train.Features(
                         feature={
                             # Float32 erhält exakt dieselben Werte wie der bisherige Pfad.
-                            "x": tf.train.Feature(bytes_list=tf.train.BytesList(value=[x.tobytes()])),
+                            "x": tf.train.Feature(bytes_list=tf.train.BytesList(value=[samples])),
                             "y": tf.train.Feature(float_list=tf.train.FloatList(value=[float(y[0])])),
                             "w": tf.train.Feature(float_list=tf.train.FloatList(value=[float(w[0])])),
                         }
@@ -70,9 +88,15 @@ def tfrecord(processor, config: dict, examples: int) -> tuple[Path, dict]:
                 print(f"Input cache: {written}/{examples} examples", flush=True)
     temporary.replace(path)
     pending = metadata.with_suffix(".part")
-    pending.write_text(json.dumps(stamp, sort_keys=True))
+    pending.write_text(json.dumps({"stamp": stamp, "content_sha256": content.hexdigest()}, sort_keys=True))
     pending.replace(metadata)
-    return path, {"reused": False, "examples": examples, "seconds": time.monotonic() - start, "signature": key}
+    return path, {
+        "reused": False,
+        "examples": examples,
+        "seconds": time.monotonic() - start,
+        "signature": key,
+        "content_sha256": content.hexdigest(),
+    }
 
 
 def batches(processor, config: dict) -> tuple[object, dict]:

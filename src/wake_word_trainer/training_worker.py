@@ -21,6 +21,7 @@ def main() -> None:
     if args.runtime:
         import yaml
 
+        from . import calibration
         from .gpu import lease, tensorflow_device
 
         config = yaml.safe_load(Path(args.runtime).read_text())
@@ -44,7 +45,8 @@ def main() -> None:
                 from .optimized_tf import install
 
                 install(backend)
-            execute(args, remaining)
+            with calibration.fixed_conversion() if calibration.enabled(config) else contextlib.nullcontext():
+                execute(args, remaining)
     else:
         execute(args, remaining)
 
